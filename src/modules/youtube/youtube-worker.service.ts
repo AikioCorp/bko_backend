@@ -239,6 +239,7 @@ export class YouTubeWorkerService {
 
         // Filtrage des Shorts si excludeShorts est actif (par défaut true)
         const isShort =
+          (item.durationSeconds > 0 && item.durationSeconds <= 180) ||
           item.enclosureUrl.includes("/shorts/") ||
           /#shorts?\b/i.test(item.title) ||
           /#shorts?\b/i.test(item.description || "");

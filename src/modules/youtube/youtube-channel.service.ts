@@ -137,8 +137,11 @@ export class YouTubeChannelService {
    * Résout une chaîne YouTube et prévisualise ses vidéos récentes disponibles dans le flux Atom et l'onglet Vidéos.
    */
   static async previewChannel(rawInput: string, podcastId?: string, pageToken?: string, discovery: unknown = {}) {
-    const options = z.object({mode:z.enum(["STANDARD","SHORTS","ALL"]).default("ALL")}).parse(discovery);
-    const likelyShort=(item:any)=>/#shorts?\b/i.test(item.title+" "+(item.description||""));
+    const options = z.object({mode:z.enum(["STANDARD","SHORTS","ALL"]).default("STANDARD")}).parse(discovery);
+    // Duration is a conservative filter: untagged videos up to three minutes are Shorts.
+    const likelyShort=(item:any)=>(item.durationSeconds>0&&item.durationSeconds<=180)||
+      (item.enclosureUrl||item.canonicalUrl||"").includes("/shorts/")||
+      /#shorts?\b/i.test(item.title+" "+(item.description||""));
     const matches=(item:any)=>options.mode==="ALL"||(options.mode==="SHORTS"?likelyShort(item):!likelyShort(item));
     const resolved=await YouTubeResolverService.resolveChannel(rawInput);
     let items:any[],nextPageToken:string|null=null,totalResults:number|null=null;
@@ -162,7 +165,7 @@ export class YouTubeChannelService {
     const ids=items.map(i=>i.youtubeVideoId).filter(Boolean);
     const imported=podcastId?await prisma.youtubeImportedVideo.findMany({where:{videoId:{in:ids},youtubeChannel:{podcastId}},select:{videoId:true,localEpisodeId:true}}):[];
     const map=new Map(imported.map(i=>[i.videoId,i.localEpisodeId]));
-    const videos=items.map(i=>({videoId:i.youtubeVideoId,youtubeVideoId:i.youtubeVideoId,title:i.title,description:i.description,publishedAt:i.pubDate,thumbnailUrl:i.thumbnailUrl,canonicalUrl:i.enclosureUrl,durationSeconds:i.durationKnown?i.durationSeconds:null,durationLabel:i.durationKnown?this.formatDuration(i.durationSeconds):"Durée inconnue",embeddable:i.embeddable??null,isLikelyShort:/#shorts?\b/i.test(i.title+" "+i.description),alreadyImported:map.has(i.youtubeVideoId),isAlreadyImported:map.has(i.youtubeVideoId),localEpisodeId:map.get(i.youtubeVideoId)||null}));
+    const videos=items.map(i=>({videoId:i.youtubeVideoId,youtubeVideoId:i.youtubeVideoId,title:i.title,description:i.description,publishedAt:i.pubDate,thumbnailUrl:i.thumbnailUrl,canonicalUrl:i.enclosureUrl,durationSeconds:i.durationKnown?i.durationSeconds:null,durationLabel:i.durationKnown?this.formatDuration(i.durationSeconds):"Durée inconnue",embeddable:i.embeddable??null,isLikelyShort:likelyShort(i),alreadyImported:map.has(i.youtubeVideoId),isAlreadyImported:map.has(i.youtubeVideoId),localEpisodeId:map.get(i.youtubeVideoId)||null}));
     return {channel:resolved,hasApiKey:YouTubeCatalogService.available,source:YouTubeCatalogService.available?"API":"RECENT_FEED",nextPageToken,totalResults,videosCount:videos.length,discoveryMode:options.mode,discoveryStats:{scanned:videos.length,matching:videos.filter(i=>matches(i)).length,excluded:videos.filter(i=>!matches(i)).length,eligible:videos.filter(i=>matches(i)&&i.embeddable!==false&&!i.isAlreadyImported).length},videos,items:videos,note:YouTubeCatalogService.available?"Vidéos chargées depuis l’API YouTube. Parcourez les pages pour retrouver les anciennes vidéos.":"Vidéos récentes uniquement : ce flux ne contient pas toute la chaîne. Configurez la clé YouTube du serveur pour parcourir les archives."};
   }
 
@@ -446,7 +449,7 @@ export class YouTubeChannelService {
       await prisma.jobQueueItem.create({data:{queueName:"youtube-importer",jobType:"YOUTUBE_INITIAL_IMPORT",payload:{youtubeChannelSyncId:channel.id,podcastId,selectedVideoIds:ids},maxAttempts:5}});
       return {selectedCount:ids.length,syncStatus:"PENDING",message:"Importation des archives placée en file d’attente."};
     }
-    return this.previewChannel(channel.channelId,podcastId,options.pageToken,{mode:options.mode||"ALL"});
+    return this.previewChannel(channel.channelId,podcastId,options.pageToken,{mode:options.mode});
   }
 
   /**

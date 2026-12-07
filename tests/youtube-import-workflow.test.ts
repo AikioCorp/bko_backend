@@ -31,6 +31,24 @@ test('discovery continues past Shorts pages, preserves cursor, and bounds reques
  }finally{YouTubeResolverService.resolveChannel=resolve;YouTubeCatalogService.page=page;if(key===undefined)delete process.env.YOUTUBE_API_KEY;else process.env.YOUTUBE_API_KEY=key;}
 });
 
+test('preview detects untagged Shorts through 180 seconds and preserves explicit modes',async()=>{
+ const key=process.env.YOUTUBE_API_KEY,resolve=YouTubeResolverService.resolveChannel,page=YouTubeCatalogService.page;
+ process.env.YOUTUBE_API_KEY='test';YouTubeResolverService.resolveChannel=async()=>channel;
+ const items=[1,60,179,180,181,0].map((durationSeconds,i)=>({...video(String(i).padStart(11,'0')),durationSeconds,durationKnown:durationSeconds>0}));
+ items.push({...video('urlshort000'),durationSeconds:600,enclosureUrl:'https://www.youtube.com/shorts/urlshort000'});
+ YouTubeCatalogService.page=async()=>({items,nextPageToken:null,totalResults:items.length});
+ try{
+  const standard=await YouTubeChannelService.previewChannel(channelId);
+  assert.equal(standard.discoveryMode,'STANDARD');
+  assert.deepEqual(standard.videos.map(v=>v.isLikelyShort),[true,true,true,true,false,false,true]);
+  assert.equal(standard.discoveryStats.matching,2);assert.equal(standard.discoveryStats.eligible,2);
+  const shorts=await YouTubeChannelService.previewChannel(channelId,undefined,undefined,{mode:'SHORTS'});
+  assert.equal(shorts.discoveryStats.matching,5);
+  const all=await YouTubeChannelService.previewChannel(channelId,undefined,undefined,{mode:'ALL'});
+  assert.equal(all.discoveryStats.matching,7);
+ }finally{YouTubeResolverService.resolveChannel=resolve;YouTubeCatalogService.page=page;if(key===undefined)delete process.env.YOUTUBE_API_KEY;else process.env.YOUTUBE_API_KEY=key;}
+});
+
 test('official catalogue paginates beyond 15 and validates video channel ownership',async()=>{
  const fetch=globalThis.fetch,key=process.env.YOUTUBE_API_KEY;process.env.YOUTUBE_API_KEY='test-only';let wrong=false;
  globalThis.fetch=(async(input:any)=>{const url=new URL(String(input));let data:any;
@@ -58,15 +76,20 @@ test('connection rejects empty selection, respects paused sync, and supports fut
 test('worker imports selected archives missing from Atom and does not block future uploads after SELECT',async()=>{
  const key=process.env.YOUTUBE_API_KEY;process.env.YOUTUBE_API_KEY='test-only';
  const saved={channel:prisma.youtubeChannelSync.findUnique,podcast:prisma.podcast.findUnique,runCreate:prisma.youtubeSyncRun.create,runUpdate:prisma.youtubeSyncRun.update,channelUpdate:prisma.youtubeChannelSync.update,safeFetch:SsrfProtectionService.safeFetch,parse:RssParserService.parseXml,videos:YouTubeCatalogService.videos,page:YouTubeCatalogService.page,process:(YouTubeWorkerService as any).processVideoItem};
- let metadata=[video()],processed:string[]=[],updates:any[]=[];
- prisma.youtubeChannelSync.findUnique=(async()=>({id:'sync',podcastId:'podcast',channelId,feedUrl:channel.feedUrl,syncEnabled:true,createdAt:new Date('2026-10-01'),importSettings:{importScope:'SELECT',filterKeywords:['science'],futureSince:'2026-10-01T00:00:00Z'}})) as any;
+ let metadata=[video()],processed:string[]=[],updates:any[]=[],excludeShorts=true;
+ prisma.youtubeChannelSync.findUnique=(async()=>({id:'sync',podcastId:'podcast',channelId,feedUrl:channel.feedUrl,syncEnabled:true,createdAt:new Date('2026-10-01'),importSettings:{importScope:'SELECT',excludeShorts,filterKeywords:['science'],futureSince:'2026-10-01T00:00:00Z'}})) as any;
  prisma.podcast.findUnique=(async()=>({id:'podcast'})) as any;prisma.youtubeSyncRun.create=(async()=>({id:'run'})) as any;prisma.youtubeSyncRun.update=(async({data}:any)=>{updates.push(data);return data;}) as any;prisma.youtubeChannelSync.update=(async()=>({})) as any;
  SsrfProtectionService.safeFetch=(async()=>({status:200,text:'xml'})) as any;RssParserService.parseXml=(()=>({items:metadata})) as any;YouTubeCatalogService.videos=async ids=>ids.map(id=>video(id));YouTubeCatalogService.page=async()=>({items:metadata,nextPageToken:null,totalResults:metadata.length});
  (YouTubeWorkerService as any).processVideoItem=async(_sync:any,_pod:any,item:any)=>{processed.push(item.youtubeVideoId);return 'imported';};
  try{
   await YouTubeWorkerService.handleSync('sync','podcast',[otherId],true);assert.deepEqual(processed,[otherId],'selected video is fetched directly, outside recent feed');
   processed=[];await YouTubeWorkerService.handleSync('sync','podcast',undefined,false);assert.deepEqual(processed,[videoId],'legacy SELECT does not block a new publication');assert.equal(updates.at(-1).videosImported,1);
-  processed=[];metadata=[{...video(),embeddable:false}];YouTubeCatalogService.videos=async()=>metadata;
+  metadata=[1,60,179,180,181,0].map((durationSeconds,i)=>({...video(String(i).padStart(11,'0')),durationSeconds}));
+  processed=[];await YouTubeWorkerService.handleSync('sync','podcast');
+  assert.deepEqual(processed,metadata.slice(4).map(v=>v.youtubeVideoId));assert.equal(updates.at(-1).videosSkipped,4);
+  excludeShorts=false;processed=[];await YouTubeWorkerService.handleSync('sync','podcast');
+  assert.deepEqual(processed,metadata.map(v=>v.youtubeVideoId));
+  excludeShorts=true;processed=[];metadata=[{...video(),embeddable:false}];YouTubeCatalogService.videos=async()=>metadata;
   await YouTubeWorkerService.handleSync('sync','podcast',[videoId],true);assert.equal(processed.length,0);assert.equal(updates.at(-1).status,'PARTIAL');assert.equal(updates.at(-1).videosFailed,1);
  }finally{if(key===undefined)delete process.env.YOUTUBE_API_KEY;else process.env.YOUTUBE_API_KEY=key;prisma.youtubeChannelSync.findUnique=saved.channel;prisma.podcast.findUnique=saved.podcast;prisma.youtubeSyncRun.create=saved.runCreate;prisma.youtubeSyncRun.update=saved.runUpdate;prisma.youtubeChannelSync.update=saved.channelUpdate;SsrfProtectionService.safeFetch=saved.safeFetch;RssParserService.parseXml=saved.parse;YouTubeCatalogService.videos=saved.videos;YouTubeCatalogService.page=saved.page;(YouTubeWorkerService as any).processVideoItem=saved.process;}
 });
