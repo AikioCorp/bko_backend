@@ -6,6 +6,7 @@ import { SsrfProtectionService } from "../../services/ssrf-protection.service.js
 import { RssParserService, ParsedRssItem } from "../rss/rss-parser.service.js";
 import { YouTubeResolverService } from "./youtube-resolver.service.js";
 import { YouTubeWebSubService } from "./youtube-websub.service.js";
+import { ContentReviewService } from "../../services/content-review.service.js";
 
 export interface YouTubeImportSettings {
   autoPublish: boolean;
@@ -314,12 +315,29 @@ export class YouTubeChannelService {
   }
 
   /**
+   * Compte les épisodes actuellement en DRAFT liés à une chaîne YouTube connectée.
+   */
+  static async countDraftEpisodes(youtubeChannelId: string, podcastId: string): Promise<number> {
+    return prisma.youtubeImportedVideo.count({
+      where: {
+        youtubeChannelId,
+        localEpisodeId: { not: null },
+        localEpisode: {
+          podcastId,
+          status: "DRAFT",
+        },
+      },
+    });
+  }
+
+  /**
    * Met à jour les réglages de synchronisation ou suspend/reprend l'automatisation.
+   * Accepte `{ settings: { autoPublish, ... } }` ainsi que `{ autoPublish }` à la racine.
    */
   static async updateSettings(
     userId: string,
     podcastId: string,
-    data: { syncEnabled?: boolean; settings?: Partial<YouTubeImportSettings> }
+    data: { syncEnabled?: boolean; autoPublish?: boolean; settings?: Partial<YouTubeImportSettings> }
   ) {
     const member = await prisma.podcastMember.findUnique({
       where: { podcastId_userId: { podcastId, userId } },
@@ -332,7 +350,11 @@ export class YouTubeChannelService {
     if (!channel) throw new Error("YOUTUBE_NOT_CONNECTED");
 
     const currentSettings = (channel.importSettings as any) || {};
-    const updatedSettings = this.normalizeSettings(data.settings || {}, currentSettings);
+    const mergedInput: Partial<YouTubeImportSettings> = {
+      ...(data.settings || {}),
+      ...(data.autoPublish !== undefined ? { autoPublish: data.autoPublish } : {}),
+    };
+    const updatedSettings = this.normalizeSettings(mergedInput, currentSettings);
 
     const updated = await prisma.youtubeChannelSync.update({
       where: { podcastId },
@@ -344,7 +366,121 @@ export class YouTubeChannelService {
       },
     });
 
-    return updated;
+    const draftCount = await this.countDraftEpisodes(updated.id, podcastId);
+    const { webSubSecret, ...safeUpdated } = updated;
+
+    return {
+      ...safeUpdated,
+      draftCount,
+    };
+  }
+
+  /**
+   * Publie en un clic tous les épisodes en DRAFT liés à la chaîne YouTube connectée.
+   */
+  static async publishDrafts(userId: string, podcastId: string, isAdmin = false) {
+    if (!isAdmin) {
+      const member = await prisma.podcastMember.findUnique({
+        where: { podcastId_userId: { podcastId, userId } },
+      });
+      if (!member || member.role === "ANALYST") {
+        throw new Error("FORBIDDEN: Vous n'avez pas les droits nécessaires pour publier ces épisodes.");
+      }
+    }
+
+    const channel = await prisma.youtubeChannelSync.findUnique({ where: { podcastId } });
+    if (!channel) {
+      throw new Error("YOUTUBE_NOT_CONNECTED: Aucune chaîne YouTube n'est liée à cette émission.");
+    }
+
+    const draftImports = await prisma.youtubeImportedVideo.findMany({
+      where: {
+        youtubeChannelId: channel.id,
+        localEpisodeId: { not: null },
+        localEpisode: {
+          podcastId,
+          status: "DRAFT",
+        },
+      },
+      select: {
+        localEpisodeId: true,
+        localEpisode: {
+          select: {
+            id: true,
+            publishedAt: true,
+          },
+        },
+      },
+    });
+
+    const episodeIds = Array.from(
+      new Set(draftImports.map((item) => item.localEpisodeId).filter((id): id is string => Boolean(id)))
+    );
+
+    if (episodeIds.length === 0) {
+      return {
+        publishedCount: 0,
+        draftCount: 0,
+        status: "PUBLISHED" as const,
+        message: "Aucun brouillon à publier pour cette chaîne YouTube.",
+      };
+    }
+
+    const requiresReview = !isAdmin && (await ContentReviewService.requiresReview(userId));
+    const targetStatus = requiresReview ? ("PENDING_REVIEW" as const) : ("PUBLISHED" as const);
+    const now = new Date();
+
+    const idsWithoutDate = draftImports
+      .filter((item) => item.localEpisode && !item.localEpisode.publishedAt)
+      .map((item) => item.localEpisode!.id);
+    const idsWithDate = episodeIds.filter((id) => !idsWithoutDate.includes(id));
+
+    const publishedCount = await prisma.$transaction(async (tx) => {
+      let total = 0;
+
+      if (idsWithDate.length > 0) {
+        const res = await tx.episode.updateMany({
+          where: {
+            id: { in: idsWithDate },
+            podcastId,
+            status: "DRAFT",
+          },
+          data: {
+            status: targetStatus,
+            ...(requiresReview ? { reviewNote: null } : {}),
+          },
+        });
+        total += res.count;
+      }
+
+      if (idsWithoutDate.length > 0) {
+        const res = await tx.episode.updateMany({
+          where: {
+            id: { in: idsWithoutDate },
+            podcastId,
+            status: "DRAFT",
+          },
+          data: {
+            status: targetStatus,
+            ...(requiresReview ? { reviewNote: null } : { publishedAt: now }),
+          },
+        });
+        total += res.count;
+      }
+
+      return total;
+    });
+
+    const draftCount = await this.countDraftEpisodes(channel.id, podcastId);
+
+    return {
+      publishedCount,
+      draftCount,
+      status: targetStatus,
+      message: requiresReview
+        ? `${publishedCount} épisode(s) envoyé(s) en validation.`
+        : `${publishedCount} épisode(s) publié(s) avec succès.`,
+    };
   }
 
   /**
@@ -421,16 +557,22 @@ export class YouTubeChannelService {
       statusCounts[s.status] = s._count.id;
     }
 
+    const draftCount = await this.countDraftEpisodes(channel.id, podcastId);
     const { webSubSecret, ...safeChannel } = channel;
 
     return {
-      channel: safeChannel,
+      channel: {
+        ...safeChannel,
+        draftCount,
+      },
       counts: {
         totalDiscovered: channel._count.importedVideos,
         imported: statusCounts["IMPORTED"] || 0,
         skipped: statusCounts["SKIPPED"] || 0,
         excluded: statusCounts["EXCLUDED"] || 0,
+        draftCount,
       },
+      draftCount,
     };
   }
 

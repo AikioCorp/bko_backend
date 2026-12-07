@@ -323,6 +323,7 @@ router.get("/admin/podcasts/:podcastId/youtube/videos", authenticateToken, requi
 router.get("/admin/podcasts/:podcastId/youtube", authenticateToken, requirePermission("catalog.view"), AdminYouTubeController.getChannelStatus);
 router.post("/admin/podcasts/:podcastId/youtube/sync", authenticateToken, requirePermission("catalog.edit"), AdminYouTubeController.syncChannelNow);
 router.patch("/admin/podcasts/:podcastId/youtube/settings", authenticateToken, requirePermission("catalog.edit"), AdminYouTubeController.updateSettings);
+router.post("/admin/podcasts/:podcastId/youtube/publish-drafts", authenticateToken, requirePermission("catalog.edit"), AdminYouTubeController.publishDrafts);
 router.delete("/admin/podcasts/:podcastId/youtube", authenticateToken, requirePermission("catalog.delete"), AdminYouTubeController.disconnectChannel);
 router.post("/admin/podcasts/:podcastId/youtube/historical-import", authenticateToken, requirePermission("catalog.edit"), AdminYouTubeController.historicalImport);
 router.get("/admin/notifications/diagnostics", authenticateToken, requirePermission("catalog.view"), NotificationController.getDiagnostics);
@@ -434,6 +435,7 @@ router.post("/creator/podcasts/:podcastId/youtube/connect", authenticateToken, Y
 router.post("/creator/podcasts/:podcastId/youtube/sync", authenticateToken, YouTubeController.syncChannelNow);
 router.get("/creator/podcasts/:podcastId/youtube", authenticateToken, YouTubeController.getChannelStatus);
 router.patch("/creator/podcasts/:podcastId/youtube/settings", authenticateToken, YouTubeController.updateSettings);
+router.post("/creator/podcasts/:podcastId/youtube/publish-drafts", authenticateToken, YouTubeController.publishDrafts);
 router.delete("/creator/podcasts/:podcastId/youtube", authenticateToken, YouTubeController.disconnectChannel);
 router.post("/creator/podcasts/:podcastId/youtube/historical-import", authenticateToken, YouTubeController.historicalImport);
 

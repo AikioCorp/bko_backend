@@ -174,8 +174,9 @@ export class AdminYouTubeController {
         },
       });
       if (!channel) return sendSuccess(res, null);
+      const draftCount = await YouTubeChannelService.countDraftEpisodes(channel.id, podcastId);
       const { webSubSecret, ...safeChannel } = channel;
-      return sendSuccess(res, safeChannel);
+      return sendSuccess(res, { ...safeChannel, draftCount });
     } catch (err: any) {
       return sendError(res, err.message, "ADMIN_YOUTUBE_ERROR", 400);
     }
@@ -190,6 +191,7 @@ export class AdminYouTubeController {
         channelTitle: z.string().trim().min(1).max(200).optional(),
         channelDescription: z.string().trim().max(5000).optional(),
         syncEnabled: z.boolean().optional(),
+        autoPublish: z.boolean().optional(),
         settings: z.record(z.unknown()).optional(),
       }).strict().parse(req.body);
       const podcastId = req.params.podcastId;
@@ -197,7 +199,11 @@ export class AdminYouTubeController {
       if (!channel) return sendError(res, "Chaîne non trouvée", "NOT_FOUND", 404);
 
       const currentSettings = (channel.importSettings as any) || {};
-      const updatedSettings = YouTubeChannelService.normalizeSettings(input.settings || {},currentSettings);
+      const mergedInput = {
+        ...(input.settings || {}),
+        ...(input.autoPublish !== undefined ? { autoPublish: input.autoPublish } : {}),
+      };
+      const updatedSettings = YouTubeChannelService.normalizeSettings(mergedInput, currentSettings);
 
       const updated = await prisma.youtubeChannelSync.update({
         where: { podcastId },
@@ -211,8 +217,9 @@ export class AdminYouTubeController {
         },
       });
 
+      const draftCount = await YouTubeChannelService.countDraftEpisodes(updated.id, podcastId);
       const { webSubSecret, ...safeUpdated } = updated;
-      return sendSuccess(res, safeUpdated, "Paramètres mis à jour.");
+      return sendSuccess(res, { ...safeUpdated, draftCount }, "Paramètres mis à jour.");
     } catch (err: any) {
       if (err instanceof z.ZodError) return sendError(res, "Vérifiez les réglages de la chaîne.", "VALIDATION_ERROR", 400, err.flatten());
       return sendError(res, err.message, "ADMIN_YOUTUBE_ERROR", 400);
@@ -279,6 +286,20 @@ export class AdminYouTubeController {
       return sendSuccess(res, channels.map(({ webSubSecret, ...safeChannel }) => safeChannel));
     } catch (err: any) {
       return sendError(res, err.message, "ADMIN_YOUTUBE_ERROR", 400);
+    }
+  }
+
+  /**
+   * POST /admin/podcasts/:podcastId/youtube/publish-drafts
+   */
+  static async publishDrafts(req: AuthenticatedRequest, res: Response) {
+    try {
+      const podcastId = req.params.podcastId;
+      const result = await YouTubeChannelService.publishDrafts(req.user!.id, podcastId, true);
+      return sendSuccess(res, result, result.message);
+    } catch (err: any) {
+      const status = err.message.startsWith("YOUTUBE_NOT_CONNECTED") ? 404 : 400;
+      return sendError(res, err.message, "ADMIN_YOUTUBE_ERROR", status);
     }
   }
 

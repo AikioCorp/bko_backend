@@ -74,7 +74,7 @@ export class YouTubeController {
 
   /**
    * PATCH /creator/podcasts/:podcastId/youtube/settings
-   * Met à jour les réglages d'import ou suspend/reprend la synchronisation
+   * Met à jour les réglages d'import (dont autoPublish) ou suspend/reprend la synchronisation
    */
   static async updateSettings(req: AuthenticatedRequest, res: Response) {
     try {
@@ -84,6 +84,22 @@ export class YouTubeController {
       return sendSuccess(res, updated, "Réglages de la chaîne YouTube mis à jour.");
     } catch (err: any) {
       const status = err.message.startsWith("FORBIDDEN") ? 403 : 400;
+      return sendError(res, err.message, "YOUTUBE_ERROR", status);
+    }
+  }
+
+  /**
+   * POST /creator/podcasts/:podcastId/youtube/publish-drafts
+   * Publie en un clic tous les épisodes en DRAFT liés à la chaîne YouTube connectée
+   */
+  static async publishDrafts(req: AuthenticatedRequest, res: Response) {
+    try {
+      const userId = req.user!.id;
+      const podcastId = req.params.podcastId;
+      const result = await YouTubeChannelService.publishDrafts(userId, podcastId, false);
+      return sendSuccess(res, result, result.message);
+    } catch (err: any) {
+      const status = err.message.startsWith("FORBIDDEN") ? 403 : err.message.startsWith("YOUTUBE_NOT_CONNECTED") ? 404 : 400;
       return sendError(res, err.message, "YOUTUBE_ERROR", status);
     }
   }
