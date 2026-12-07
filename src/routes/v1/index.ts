@@ -1,3 +1,4 @@
+import { posthogRouter } from "../../modules/recommendations/posthog.routes.js";
 import { CountryAdminController } from "../../modules/referentials/country-admin.controller.js";
 import { supportRouter } from "../../modules/users/support.routes.js";
 import { requireStudioAccess } from "../../middlewares/studio.middleware.js";
@@ -44,6 +45,7 @@ import rateLimit from "express-rate-limit";
 import { prisma } from "../../config/prisma.js";
 
 const router = Router();
+router.use(posthogRouter);
 
 // Rate-limiter strict pour les routes sensibles d'authentification (anti brute-force
 // login / OTP). Bien plus serré que le limiteur global. Clé par IP.
