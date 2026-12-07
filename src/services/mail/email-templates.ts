@@ -503,7 +503,7 @@ export const Emails = {
           : ""
       }
       <p style="margin: 16px 0 0 0; font-size: 13px; line-height: 1.6; color: #A1A1AA;">
-        Notre équipe vérifie le planning et vous confirmera votre créneau sous 24h par email ou téléphone/WhatsApp. Vos créneaux restent modifiables en ligne jusqu'à 24h avant chaque séance.
+        Notre équipe vérifie le planning et vous confirmera votre créneau sous 24h par email ou téléphone/WhatsApp. Vos créneaux restent modifiables en ligne jusqu'à 72h ouvrées (lundi à vendredi, hors week-end) avant chaque séance. Toute annulation à moins de 48h ouvrées est décomptée.
       </p>
     `;
 
@@ -515,7 +515,7 @@ export const Emails = {
         ? ["", "Jours de tournage sélectionnés :", ...o.scheduledSessionsSummary.map((s) => `- ${s}`)]
         : []),
       ...(o.notes ? [`Votre message : ${o.notes}`] : []),
-      "Notre équipe vérifie le planning et vous confirmera votre créneau sous 24h par email ou WhatsApp. Vos créneaux restent modifiables en ligne jusqu'à 24h avant chaque séance.",
+      "Notre équipe vérifie le planning et vous confirmera votre créneau sous 24h par email ou WhatsApp. Vos créneaux restent modifiables en ligne jusqu'à 72h ouvrées (lundi à vendredi, hors week-end) avant chaque séance. Toute annulation à moins de 48h ouvrées est décomptée.",
     ];
 
     const htmlContent = emailShell({
@@ -940,7 +940,7 @@ export const Emails = {
       ${
         isClientAudience
           ? `<p style="margin: 16px 0 0 0; font-size: 12px; line-height: 1.6; color: #A1A1AA;">
-               Rappel : toute modification en ligne reste possible jusqu'à 24h avant le début de la séance. À moins de 24h, contactez directement l'équipe studio.
+               Rappel : toute modification en ligne reste possible jusqu'à 72h ouvrées (lundi à vendredi, hors week-end) avant le début de la séance. Toute annulation à moins de 48h ouvrées est décomptée.
              </p>`
           : ""
       }
@@ -992,6 +992,117 @@ export const Emails = {
       subject,
       html: htmlContent,
       text: text(title, paragraphs, actionUrl),
+    };
+  },
+
+  studioDraftReminder(
+    to: string,
+    o: {
+      contactName: string;
+      offerName?: string | null;
+      needLabel?: string | null;
+      spaceLabel?: string | null;
+      preferredDate?: string | null;
+      timeSlot?: string | null;
+      durationLabel?: string | null;
+      itemsSummary?: string[];
+      scheduledSessionsSummary?: string[];
+      estimatedPrice?: string | null;
+      resumeUrl?: string;
+    }
+  ): Mail {
+    const resumeUrl = o.resumeUrl || `${APP_URL}/tarifs?resumeDraft=1`;
+    const firstName = o.contactName?.trim().split(/\s+/)[0] || "Bonjour";
+    const greeting = o.contactName?.trim() ? `Bonjour ${firstName},` : "Bonjour,";
+
+    const rows: Array<[string, string]> = [];
+    if (o.offerName) rows.push(["Formule / Pack", o.offerName]);
+    else if (o.needLabel) rows.push(["Besoin", o.needLabel]);
+    if (o.spaceLabel) rows.push(["Espace", o.spaceLabel]);
+    if (o.preferredDate) rows.push(["Date souhaitée", o.preferredDate]);
+    if (o.timeSlot) rows.push(["Créneau", o.timeSlot]);
+    if (o.durationLabel) rows.push(["Durée", o.durationLabel]);
+    if (o.estimatedPrice) rows.push(["Total estimé", o.estimatedPrice]);
+
+    const rowsHtml =
+      rows.length > 0
+        ? `<table role="presentation" width="100%" border="0" cellpadding="0" cellspacing="0" style="background-color: #1C1C1F; border: 1px solid #27272A; border-radius: 12px; overflow: hidden; margin: 16px 0;">
+            ${rows
+              .map(
+                ([k, v]) => `
+                <tr>
+                  <td style="padding: 8px 12px; font-size: 13px; color: #A1A1AA; border-bottom: 1px solid #27272A; width: 38%;">${esc(k)}</td>
+                  <td style="padding: 8px 12px; font-size: 13px; font-weight: 600; color: #FFFFFF; border-bottom: 1px solid #27272A;">${esc(v)}</td>
+                </tr>`
+              )
+              .join("")}
+          </table>`
+        : "";
+
+    const itemsHtml =
+      o.itemsSummary && o.itemsSummary.length > 0
+        ? `<div style="background-color: #18181B; border: 1px solid #27272A; border-radius: 10px; padding: 12px 14px; margin: 14px 0;">
+             <p style="margin: 0 0 8px 0; font-size: 12px; font-weight: 700; color: #FFBF00; text-transform: uppercase;">Votre sélection enregistrée</p>
+             <ul style="margin: 0; padding-left: 18px; color: #F4F4F5; font-size: 13px; line-height: 1.6;">
+               ${o.itemsSummary.map((item) => `<li>${esc(item)}</li>`).join("")}
+             </ul>
+           </div>`
+        : "";
+
+    const sessionsHtml =
+      o.scheduledSessionsSummary && o.scheduledSessionsSummary.length > 0
+        ? `<div style="background-color: #18181B; border: 1px solid #27272A; border-radius: 10px; padding: 12px 14px; margin: 14px 0;">
+             <p style="margin: 0 0 8px 0; font-size: 12px; font-weight: 700; color: #FFBF00; text-transform: uppercase;">Dates présélectionnées</p>
+             <ul style="margin: 0; padding-left: 18px; color: #F4F4F5; font-size: 13px; line-height: 1.6;">
+               ${o.scheduledSessionsSummary.map((s) => `<li>${esc(s)}</li>`).join("")}
+             </ul>
+           </div>`
+        : "";
+
+    const title = "Votre réservation Studio vous attend";
+
+    const contentHtml = `
+      <p style="margin: 0 0 14px 0; font-size: 15px; line-height: 1.65; color: #D4D4D8;">
+        ${esc(greeting)}
+      </p>
+      <p style="margin: 0 0 14px 0; font-size: 14px; line-height: 1.65; color: #D4D4D8;">
+        Vous avez commencé une réservation au Studio Bamako Podcast. Votre panier a bien été sauvegardé afin que vous puissiez reprendre exactement là où vous vous êtes arrêté(e).
+      </p>
+      ${rowsHtml}
+      ${itemsHtml}
+      ${sessionsHtml}
+      <p style="margin: 14px 0 0 0; font-size: 13px; line-height: 1.6; color: #A1A1AA;">
+        Si vous avez une question ou souhaitez d'abord planifier une visite gratuite du studio (15 à 30 min), notre équipe reste à votre écoute.
+      </p>
+    `;
+
+    const paragraphs = [
+      greeting,
+      "Vous avez commencé une réservation au Studio Bamako Podcast. Votre sélection a été sauvegardée pour vous permettre de reprendre facilement.",
+      ...rows.map(([k, v]) => `${k} : ${v}`),
+      ...(o.itemsSummary && o.itemsSummary.length > 0
+        ? ["", "Votre sélection :", ...o.itemsSummary.map((item) => `- ${item}`)]
+        : []),
+      ...(o.scheduledSessionsSummary && o.scheduledSessionsSummary.length > 0
+        ? ["", "Dates présélectionnées :", ...o.scheduledSessionsSummary.map((s) => `- ${s}`)]
+        : []),
+      "Reprendre ma réservation :",
+    ];
+
+    const htmlContent = emailShell({
+      preheader: "Votre sélection Studio est sauvegardée — reprenez votre réservation en un clic",
+      badge: "STUDIO BAMAKO PODCAST",
+      title,
+      contentHtml,
+      cta: { label: "Reprendre ma réservation", url: resumeUrl },
+      footerNote: "Rappel unique envoyé automatiquement pour votre panier studio non finalisé.",
+    });
+
+    return {
+      to,
+      subject: "Votre réservation Studio Bamako Podcast vous attend",
+      html: htmlContent,
+      text: text(title, paragraphs, resumeUrl),
     };
   },
 };

@@ -1,5 +1,6 @@
 import { Router } from "express";
 import { StudioBookingController } from "./studio-booking.controller.js";
+import { StudioDraftController } from "./studio-draft.controller.js";
 import { StudioOfferController } from "./StudioOfferController.js";
 import { authenticateToken, optionalAuthenticateToken } from "../../middlewares/auth.middleware.js";
 import { requirePermission } from "../../middlewares/permission.middleware.js";
@@ -13,6 +14,11 @@ studioRouter.get("/studio-offers", StudioOfferController.getActiveOffers);
 studioRouter.get("/studio/spaces", StudioBookingController.getSpaces);
 studioRouter.get("/studio/availability", StudioBookingController.getAvailability);
 studioRouter.get("/studio/bookings/availability", StudioBookingController.getAvailability);
+
+// --- PANIER / BROUILLON DE RÉSERVATION STUDIO (UTILISATEUR CONNECTÉ) ---
+studioRouter.get("/studio/draft", authenticateToken, StudioDraftController.getMyDraft);
+studioRouter.put("/studio/draft", authenticateToken, StudioDraftController.upsertMyDraft);
+studioRouter.delete("/studio/draft", authenticateToken, StudioDraftController.deleteMyDraft);
 
 // --- RÉSERVATIONS STUDIO (PUBLIC & CLIENT/CRÉATEUR CONNECTÉ) ---
 studioRouter.post("/studio/bookings", optionalAuthenticateToken, StudioBookingController.submitBooking);

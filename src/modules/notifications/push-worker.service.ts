@@ -6,7 +6,9 @@ interface PushJobPayload {
   title: string;
   body: string;
   route?: string;
+  actionUrl?: string;
   type?: string;
+  category?: string;
   actionLabel?: string;
 }
 
@@ -35,12 +37,15 @@ export class PushWorkerService {
     try {
       const payload = job.payload as unknown as PushJobPayload;
       if (Array.isArray(payload.userIds) && payload.userIds.length > 0) {
+        const targetRoute = payload.actionUrl || payload.route || "/notifications";
         await PushNotificationService.sendToUsers(payload.userIds, {
           title: payload.title,
           body: payload.body,
-          route: payload.route,
+          route: targetRoute,
           data: {
             type: payload.type || "GENERIC",
+            category: payload.category || "SYSTEM",
+            actionUrl: targetRoute,
             actionLabel: payload.actionLabel || "Ouvrir",
           },
         });

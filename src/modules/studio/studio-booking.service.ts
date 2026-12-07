@@ -12,16 +12,54 @@ import {
   normalizeStudioSpaceKey,
 } from "./studio-spaces.js";
 
+import {
+  CANCEL_FREE_MIN_BUSINESS_HOURS,
+  CANCEL_LATE_MESSAGE,
+  MIN_BOOKING_ADVANCE_HOURS,
+  RESCHEDULE_LOCK_MESSAGE,
+  RESCHEDULE_MIN_BUSINESS_HOURS,
+  STUDIO_CLOSE_MINUTES,
+  STUDIO_OPEN_MINUTES,
+  STUDIO_TIMEZONE,
+  STUDIO_VISIT_LATEST_START_MINUTES,
+  VISIT_DEFAULT_DURATION_HOURS,
+  VISIT_DURATION_ERROR_MESSAGE,
+  VISIT_MAX_DURATION_HOURS,
+  VISIT_MIN_DURATION_HOURS,
+  WEEKEND_CLOSED_MESSAGE,
+  SAME_DAY_BOOKING_MESSAGE,
+  getBamakoSlotUtcDate,
+  getBusinessHoursUntil,
+  isBusinessDateString,
+  subtractBusinessHours,
+  validateStudioBookingSlot,
+} from "./studio-business-hours.js";
+import { StudioDraftService } from "./studio-draft.service.js";
+
+export {
+  CANCEL_FREE_MIN_BUSINESS_HOURS,
+  CANCEL_LATE_MESSAGE,
+  MIN_BOOKING_ADVANCE_HOURS,
+  RESCHEDULE_LOCK_MESSAGE,
+  RESCHEDULE_MIN_BUSINESS_HOURS,
+  STUDIO_CLOSE_MINUTES,
+  STUDIO_OPEN_MINUTES,
+  STUDIO_TIMEZONE,
+  STUDIO_VISIT_LATEST_START_MINUTES,
+  VISIT_DEFAULT_DURATION_HOURS,
+  VISIT_DURATION_ERROR_MESSAGE,
+  VISIT_MAX_DURATION_HOURS,
+  VISIT_MIN_DURATION_HOURS,
+  getBusinessHoursUntil,
+  isBusinessDateString,
+  subtractBusinessHours,
+  validateStudioBookingSlot,
+};
+
 const EMAIL_RE = /^[^\s@<>",;]+@[^\s@<>",;]+\.[^\s@<>",;]+$/;
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
-const STUDIO_OPEN_MINUTES = 9 * 60; // 09:00
-const STUDIO_CLOSE_MINUTES = 20 * 60; // 20:00
-const STUDIO_TIMEZONE = "Africa/Bamako"; // UTC+00:00
-export const RESCHEDULE_MIN_NOTICE_HOURS = 24;
-export const RESCHEDULE_MIN_NOTICE_MS = RESCHEDULE_MIN_NOTICE_HOURS * 60 * 60 * 1000;
-export const RESCHEDULE_LOCK_MESSAGE =
-  "Modification impossible à moins de 24h de la séance — contactez l'équipe studio";
+export const RESCHEDULE_MIN_NOTICE_HOURS = RESCHEDULE_MIN_BUSINESS_HOURS;
 
 export interface ScheduledSession {
   index?: number;
@@ -222,7 +260,7 @@ export function parseTimeSlotInterval(
   if (singleStart !== null) {
     const durMin =
       durationHours && Number.isFinite(durationHours) && durationHours > 0
-        ? Math.max(30, Math.round(durationHours * 60))
+        ? Math.max(15, Math.round(durationHours * 60))
         : 60;
     return { start: singleStart, end: singleStart + durMin };
   }
@@ -427,15 +465,15 @@ export function getSessionStartUtc(dateStr?: string | null, timeSlot?: string | 
   return new Date(Date.UTC(year, month - 1, day, hour, minute, 0, 0));
 }
 
-export function assertSessionOutside24hWindow(
+export function assertSessionOutsideRescheduleWindow(
   dateStr?: string | null,
   timeSlot?: string | null,
   nowMs: number = Date.now()
 ): void {
   const start = getSessionStartUtc(dateStr, timeSlot);
   if (!start) return;
-  const diffMs = start.getTime() - nowMs;
-  if (diffMs <= RESCHEDULE_MIN_NOTICE_MS) {
+  const businessHoursUntil = getBusinessHoursUntil(start, new Date(nowMs));
+  if (businessHoursUntil < RESCHEDULE_MIN_BUSINESS_HOURS) {
     const err: any = new Error(RESCHEDULE_LOCK_MESSAGE);
     err.code = "RESCHEDULE_WINDOW_CLOSED";
     err.statusCode = 400;
@@ -443,9 +481,13 @@ export function assertSessionOutside24hWindow(
   }
 }
 
+/** Alias conservé pour rétro-compatibilité interne (applique désormais la règle des 72h ouvrées). */
+export const assertSessionOutside24hWindow = assertSessionOutsideRescheduleWindow;
+
 export function getRescheduleEligibility(
   booking: {
     status: StudioBookingStatus;
+    needType?: StudioBookingNeed;
     preferredDate?: string | null;
     timeSlot?: string | null;
     scheduledSessions?: unknown;
@@ -455,6 +497,11 @@ export function getRescheduleEligibility(
   canReschedule: boolean;
   rescheduleLockReason: string | null;
   rescheduleDeadline: string | null;
+  canCancel: boolean;
+  canCancelFree: boolean;
+  cancelDeadline: string | null;
+  cancelPolicyNote: string | null;
+  businessHoursUntilSession: number | null;
 } {
   if (
     booking.status === StudioBookingStatus.CANCELLED ||
@@ -464,10 +511,18 @@ export function getRescheduleEligibility(
       canReschedule: false,
       rescheduleLockReason: "Une réservation annulée ou terminée ne peut plus être modifiée.",
       rescheduleDeadline: null,
+      canCancel: false,
+      canCancelFree: false,
+      cancelDeadline: null,
+      cancelPolicyNote: "Une réservation annulée ou terminée ne peut plus être annulée.",
+      businessHoursUntilSession: null,
     };
   }
 
+  const nowDate = new Date(nowMs);
+  const isVisit = booking.needType === StudioBookingNeed.STUDIO_VISIT;
   const sessions = parseScheduledSessions(booking.scheduledSessions);
+
   if (sessions.length > 0) {
     const sessionStarts = sessions
       .map((s) => getSessionStartUtc(s.date, s.timeSlot))
@@ -475,48 +530,96 @@ export function getRescheduleEligibility(
       .sort((a, b) => a.getTime() - b.getTime());
 
     if (sessionStarts.length === 0) {
-      return { canReschedule: true, rescheduleLockReason: null, rescheduleDeadline: null };
-    }
-
-    const modifiableSessions = sessionStarts.filter(
-      (d) => d.getTime() - nowMs > RESCHEDULE_MIN_NOTICE_MS
-    );
-    const nextReference = modifiableSessions[0] ?? sessionStarts[0];
-    const deadline = new Date(nextReference.getTime() - RESCHEDULE_MIN_NOTICE_MS).toISOString();
-
-    if (modifiableSessions.length === 0) {
       return {
-        canReschedule: false,
-        rescheduleLockReason: RESCHEDULE_LOCK_MESSAGE,
-        rescheduleDeadline: deadline,
+        canReschedule: true,
+        rescheduleLockReason: null,
+        rescheduleDeadline: null,
+        canCancel: true,
+        canCancelFree: true,
+        cancelDeadline: null,
+        cancelPolicyNote: isVisit
+          ? "Visite gratuite annulable en ligne."
+          : "Annulation gratuite jusqu'à 48h ouvrées avant la séance (lun.–ven., hors week-end).",
+        businessHoursUntilSession: null,
       };
     }
 
+    const modifiableSessions = sessionStarts.filter(
+      (d) => getBusinessHoursUntil(d, nowDate) >= RESCHEDULE_MIN_BUSINESS_HOURS
+    );
+    const nextReference = modifiableSessions[0] ?? sessionStarts[0];
+    const earliestSession = sessionStarts[0];
+    const rescheduleDeadline = subtractBusinessHours(
+      nextReference,
+      RESCHEDULE_MIN_BUSINESS_HOURS
+    ).toISOString();
+    const cancelDeadline = subtractBusinessHours(
+      earliestSession,
+      CANCEL_FREE_MIN_BUSINESS_HOURS
+    ).toISOString();
+    const businessHoursUntilEarliest = getBusinessHoursUntil(earliestSession, nowDate);
+    const roundedHours = Math.round(businessHoursUntilEarliest * 10) / 10;
+    const canCancelFree =
+      isVisit || businessHoursUntilEarliest >= CANCEL_FREE_MIN_BUSINESS_HOURS;
+
     return {
-      canReschedule: true,
-      rescheduleLockReason: null,
-      rescheduleDeadline: deadline,
+      canReschedule: modifiableSessions.length > 0,
+      rescheduleLockReason: modifiableSessions.length > 0 ? null : RESCHEDULE_LOCK_MESSAGE,
+      rescheduleDeadline,
+      canCancel: true,
+      canCancelFree,
+      cancelDeadline,
+      cancelPolicyNote: canCancelFree
+        ? isVisit
+          ? "Visite gratuite annulable en ligne."
+          : "Annulation gratuite jusqu'à 48h ouvrées avant la séance (lun.–ven., hors week-end)."
+        : CANCEL_LATE_MESSAGE,
+      businessHoursUntilSession: roundedHours,
     };
   }
 
   const start = getSessionStartUtc(booking.preferredDate, booking.timeSlot);
   if (!start) {
-    return { canReschedule: true, rescheduleLockReason: null, rescheduleDeadline: null };
-  }
-
-  const deadline = new Date(start.getTime() - RESCHEDULE_MIN_NOTICE_MS).toISOString();
-  if (start.getTime() - nowMs <= RESCHEDULE_MIN_NOTICE_MS) {
     return {
-      canReschedule: false,
-      rescheduleLockReason: RESCHEDULE_LOCK_MESSAGE,
-      rescheduleDeadline: deadline,
+      canReschedule: true,
+      rescheduleLockReason: null,
+      rescheduleDeadline: null,
+      canCancel: true,
+      canCancelFree: true,
+      cancelDeadline: null,
+      cancelPolicyNote: isVisit
+        ? "Visite gratuite annulable en ligne."
+        : "Annulation gratuite jusqu'à 48h ouvrées avant la séance (lun.–ven., hors week-end).",
+      businessHoursUntilSession: null,
     };
   }
 
+  const businessHoursUntil = getBusinessHoursUntil(start, nowDate);
+  const roundedHours = Math.round(businessHoursUntil * 10) / 10;
+  const rescheduleDeadline = subtractBusinessHours(
+    start,
+    RESCHEDULE_MIN_BUSINESS_HOURS
+  ).toISOString();
+  const cancelDeadline = subtractBusinessHours(
+    start,
+    CANCEL_FREE_MIN_BUSINESS_HOURS
+  ).toISOString();
+  const canReschedule = businessHoursUntil >= RESCHEDULE_MIN_BUSINESS_HOURS;
+  const canCancelFree = isVisit || businessHoursUntil >= CANCEL_FREE_MIN_BUSINESS_HOURS;
+
   return {
-    canReschedule: true,
-    rescheduleLockReason: null,
-    rescheduleDeadline: deadline,
+    canReschedule,
+    rescheduleLockReason: canReschedule ? null : RESCHEDULE_LOCK_MESSAGE,
+    rescheduleDeadline,
+    canCancel: true,
+    canCancelFree,
+    cancelDeadline,
+    cancelPolicyNote: canCancelFree
+      ? isVisit
+        ? "Visite gratuite annulable en ligne."
+        : "Annulation gratuite jusqu'à 48h ouvrées avant la séance (lun.–ven., hors week-end)."
+      : CANCEL_LATE_MESSAGE,
+    businessHoursUntilSession: roundedHours,
   };
 }
 
@@ -601,6 +704,8 @@ async function assertSlotNotConflicting(params: {
   roomKey: string;
   excludeBookingId?: string;
   requireFuture?: boolean;
+  isVisit?: boolean;
+  enforceStrictHours?: boolean;
 }) {
   if (!DATE_RE.test(params.date)) {
     const err: any = new Error("Format de date invalide. Utilisez YYYY-MM-DD.");
@@ -609,12 +714,26 @@ async function assertSlotNotConflicting(params: {
     throw err;
   }
 
-  if (isFlexibleSlot(params.timeSlot)) return;
+  const flexible = isFlexibleSlot(params.timeSlot);
+  const candidateInterval = flexible
+    ? null
+    : parseTimeSlotInterval(params.timeSlot, params.durationHours);
 
-  const candidateInterval = parseTimeSlotInterval(params.timeSlot, params.durationHours);
-  if (!candidateInterval) return;
-
-  if (params.requireFuture) {
+  if (params.enforceStrictHours !== false) {
+    const validation = validateStudioBookingSlot({
+      date: params.date,
+      startMinutes: candidateInterval?.start ?? null,
+      endMinutes: candidateInterval?.end ?? null,
+      isVisit: params.isVisit,
+      enforceAdvanceNotice: Boolean(params.requireFuture),
+    });
+    if (!validation.valid) {
+      const err: any = new Error(validation.message);
+      err.code = validation.code;
+      err.statusCode = 400;
+      throw err;
+    }
+  } else if (params.requireFuture && candidateInterval) {
     const { dateStr: todayStr, minutesNow } = getBamakoNow();
     if (params.date < todayStr || (params.date === todayStr && candidateInterval.start <= minutesNow)) {
       const err: any = new Error(
@@ -625,6 +744,8 @@ async function assertSlotNotConflicting(params: {
       throw err;
     }
   }
+
+  if (flexible || !candidateInterval) return;
 
   const { intervals } = await getConfirmedIntervalsForDate(
     params.date,
@@ -651,6 +772,8 @@ async function validateAndNormalizeScheduledSessions(
     studioOnly: boolean;
     offerName?: string | null;
     requireFuture?: boolean;
+    isVisit?: boolean;
+    enforceStrictHours?: boolean;
     excludeBookingId?: string;
     skipFutureCheckIndexes?: Set<number>;
   }
@@ -734,6 +857,8 @@ async function validateAndNormalizeScheduledSessions(
       roomKey: normalizedRoom,
       excludeBookingId: opts.excludeBookingId,
       requireFuture: shouldCheckFuture,
+      isVisit: opts.isVisit,
+      enforceStrictHours: opts.enforceStrictHours,
     });
 
     normalized.push({
@@ -1004,9 +1129,11 @@ export class StudioBookingService {
   }
 
   /**
-   * Disponibilités façon Calendly (tranches horaires 09h00–20h00)
-   * Basées sur les réservations confirmées, avec prise en compte de la durée
-   * et du statut des espaces (Salle VIP marquée en cours d'aménagement).
+   * Disponibilités façon Calendly (tranches horaires strictes 09h00–18h00, lundi à vendredi).
+   * - Jamais le week-end (samedi/dimanche fermés)
+   * - Jamais le même jour et au minimum 7h d'avance (heure Africa/Bamako)
+   * - Aucun créneau ne démarre à 18h00 ; toute séance se termine au plus tard à 18h00
+   *   (17h max pour 1h, 16h max pour 2h, 17h30 max pour visite 15–30 min)
    */
   static async getAvailability(params: {
     date: string;
@@ -1030,19 +1157,32 @@ export class StudioBookingService {
       params.durationHours && Number.isFinite(params.durationHours) && params.durationHours > 0
         ? params.durationHours
         : isVisit
-          ? 0.5
+          ? VISIT_DEFAULT_DURATION_HOURS
           : 1;
-    const requestedDurationHours = Math.max(0.5, Math.min(11, rawDuration));
+    const requestedDurationHours = isVisit
+      ? Math.max(VISIT_MIN_DURATION_HOURS, Math.min(VISIT_MAX_DURATION_HOURS, rawDuration))
+      : Math.max(0.5, Math.min(9, rawDuration));
     const requestedDurationMinutes = Math.round(requestedDurationHours * 60);
 
     const slotIntervalMinutes =
-      params.intervalMinutes === 30 || (isVisit && requestedDurationMinutes === 30) ? 30 : 60;
+      params.intervalMinutes === 15
+        ? 15
+        : params.intervalMinutes === 30
+          ? 30
+          : isVisit
+            ? requestedDurationMinutes <= 15
+              ? 15
+              : 30
+            : 60;
 
     // Récupérer les créneaux CONFIRMES de cette date (incluant les séances multi-dates des packs)
     const { intervals: confirmedIntervals, confirmedBookingsCount } =
       await getConfirmedIntervalsForDate(cleanDate, spaceInfo.key);
 
-    const { dateStr: todayStr, minutesNow } = getBamakoNow();
+    const nowDate = new Date();
+    const nowMs = nowDate.getTime();
+    const { dateStr: todayStr } = getBamakoNow();
+    const isBusinessDay = isBusinessDateString(cleanDate);
     const isPastDate = cleanDate < todayStr;
     const isToday = cleanDate === todayStr;
 
@@ -1072,7 +1212,19 @@ export class StudioBookingService {
         continue;
       }
 
-      if (isPastDate || (isToday && start <= minutesNow)) {
+      if (!isBusinessDay) {
+        slots.push({
+          start: startStr,
+          end: endStr,
+          label,
+          status: "unavailable",
+          available: false,
+          reason: "WEEKEND_CLOSED",
+        });
+        continue;
+      }
+
+      if (isPastDate) {
         slots.push({
           start: startStr,
           end: endStr,
@@ -1080,6 +1232,50 @@ export class StudioBookingService {
           status: "past",
           available: false,
           reason: "PAST_SLOT",
+        });
+        continue;
+      }
+
+      if (isToday) {
+        slots.push({
+          start: startStr,
+          end: endStr,
+          label,
+          status: "unavailable",
+          available: false,
+          reason: "SAME_DAY_NOT_ALLOWED",
+        });
+        continue;
+      }
+
+      const slotStartUtc = getBamakoSlotUtcDate(cleanDate, start);
+      if (
+        slotStartUtc &&
+        slotStartUtc.getTime() - nowMs < MIN_BOOKING_ADVANCE_HOURS * 60 * 60 * 1000
+      ) {
+        slots.push({
+          start: startStr,
+          end: endStr,
+          label,
+          status: "unavailable",
+          available: false,
+          reason: "MIN_ADVANCE_NOT_MET",
+        });
+        continue;
+      }
+
+      if (
+        start >= STUDIO_CLOSE_MINUTES ||
+        candidateEnd > STUDIO_CLOSE_MINUTES ||
+        (isVisit && start > STUDIO_VISIT_LATEST_START_MINUTES)
+      ) {
+        slots.push({
+          start: startStr,
+          end: endStr,
+          label,
+          status: "unavailable",
+          available: false,
+          reason: "EXCEEDS_CLOSING_HOURS",
         });
         continue;
       }
@@ -1100,18 +1296,6 @@ export class StudioBookingService {
         continue;
       }
 
-      if (candidateEnd > STUDIO_CLOSE_MINUTES) {
-        slots.push({
-          start: startStr,
-          end: endStr,
-          label,
-          status: "unavailable",
-          available: false,
-          reason: "EXCEEDS_CLOSING_HOURS",
-        });
-        continue;
-      }
-
       slots.push({
         start: startStr,
         end: endStr,
@@ -1127,7 +1311,6 @@ export class StudioBookingService {
       ["MATIN", { start: 9 * 60, end: 13 * 60 }],
       ["MIDI", { start: 12 * 60, end: 15 * 60 }],
       ["APRES_MIDI", { start: 14 * 60, end: 18 * 60 }],
-      ["SOIR", { start: 18 * 60, end: 20 * 60 }],
       ["JOURNEE", { start: STUDIO_OPEN_MINUTES, end: STUDIO_CLOSE_MINUTES }],
     ];
     for (const [key, interval] of periodChecks) {
@@ -1135,6 +1318,12 @@ export class StudioBookingService {
         legacyBooked.add(key);
       }
     }
+
+    const closedReason = !isBusinessDay
+      ? WEEKEND_CLOSED_MESSAGE
+      : isToday
+        ? SAME_DAY_BOOKING_MESSAGE
+        : null;
 
     return {
       date: cleanDate,
@@ -1145,6 +1334,8 @@ export class StudioBookingService {
       bookable: spaceInfo.bookable,
       statusLabel: spaceInfo.statusLabel,
       unavailableReason: spaceInfo.unavailableReason,
+      isOpenDay: isBusinessDay,
+      closedReason,
       timezone: STUDIO_TIMEZONE,
       openingHours: {
         start: formatMinutes(STUDIO_OPEN_MINUTES),
@@ -1152,6 +1343,16 @@ export class StudioBookingService {
       },
       slotIntervalMinutes,
       requestedDurationHours,
+      visitDurationRangeMinutes: { min: 15, max: 30 },
+      policies: {
+        openDays: ["MONDAY", "TUESDAY", "WEDNESDAY", "THURSDAY", "FRIDAY"],
+        openingHours: "09:00-18:00",
+        sameDayAllowed: false,
+        minAdvanceHours: MIN_BOOKING_ADVANCE_HOURS,
+        rescheduleMinBusinessHours: RESCHEDULE_MIN_BUSINESS_HOURS,
+        cancelFreeMinBusinessHours: CANCEL_FREE_MIN_BUSINESS_HOURS,
+        businessDaysOnly: true,
+      },
       slots,
       bookedSlots: Array.from(legacyBooked),
       confirmedBookingsCount,
@@ -1205,13 +1406,19 @@ export class StudioBookingService {
     const finalRoom =
       selectedOffer?.studioOnly && !normalizedRoom ? "STUDIO_PRINCIPAL" : normalizedRoom;
 
-    // 2. Durée résolue (Visite studio : 30 min ou 1h, défaut 30 min)
+    // 2. Durée résolue (Visite studio : 15 à 30 min max, défaut 30 min)
     let resolvedDuration = input.durationHours ?? null;
     if (isVisit) {
       if (resolvedDuration === null || resolvedDuration === undefined) {
-        resolvedDuration = 0.5;
-      } else if (resolvedDuration !== 0.5 && resolvedDuration !== 1) {
-        resolvedDuration = resolvedDuration <= 0.75 ? 0.5 : 1;
+        resolvedDuration = VISIT_DEFAULT_DURATION_HOURS;
+      } else if (
+        resolvedDuration < VISIT_MIN_DURATION_HOURS ||
+        resolvedDuration > VISIT_MAX_DURATION_HOURS
+      ) {
+        const err: any = new Error(VISIT_DURATION_ERROR_MESSAGE);
+        err.code = "INVALID_VISIT_DURATION";
+        err.statusCode = 400;
+        throw err;
       }
     }
 
@@ -1228,10 +1435,12 @@ export class StudioBookingService {
     if (hasScheduledSessions) {
       normalizedSessions = await validateAndNormalizeScheduledSessions(input.scheduledSessions!, {
         defaultRoom: finalRoom,
-        defaultDuration: resolvedDuration ?? (isVisit ? 0.5 : 1),
+        defaultDuration: resolvedDuration ?? (isVisit ? VISIT_DEFAULT_DURATION_HOURS : 1),
         studioOnly: Boolean(selectedOffer?.studioOnly),
         offerName: selectedOffer?.name,
-        requireFuture: false,
+        requireFuture: true,
+        isVisit,
+        enforceStrictHours: true,
       });
     }
 
@@ -1239,18 +1448,15 @@ export class StudioBookingService {
     const resolvedDate = cleanDate || earliestSession?.date || null;
     const resolvedSlot = cleanSlot || earliestSession?.timeSlot || null;
 
-    if (
-      !hasScheduledSessions &&
-      requiresSlotCheck &&
-      resolvedDate &&
-      resolvedSlot &&
-      !isFlexibleSlot(resolvedSlot)
-    ) {
+    if (!hasScheduledSessions && requiresSlotCheck && resolvedDate) {
       await assertSlotNotConflicting({
         date: resolvedDate,
-        timeSlot: resolvedSlot,
-        durationHours: resolvedDuration ?? (isVisit ? 0.5 : 1),
+        timeSlot: resolvedSlot || "FLEXIBLE",
+        durationHours: resolvedDuration ?? (isVisit ? VISIT_DEFAULT_DURATION_HOURS : 1),
         roomKey: finalRoom ?? "STUDIO_PRINCIPAL",
+        requireFuture: true,
+        isVisit,
+        enforceStrictHours: true,
       });
     }
 
@@ -1323,8 +1529,10 @@ export class StudioBookingService {
     );
     const fullPhone = `${booking.countryCode || "+223"} ${booking.phone}`.trim();
 
-    // 6. Notification in-app au client s'il dispose d'un compte (connecté ou même email)
+    // 6. Notification in-app au client + nettoyage automatique du panier/brouillon studio
     const targetUserId = await resolveClientUserId(booking);
+    await StudioDraftService.clearDraftForUsers([userId, targetUserId]);
+
     if (targetUserId) {
       await NotificationService.notify(
         [targetUserId],
@@ -1768,6 +1976,7 @@ export class StudioBookingService {
             studioOnly: Boolean(existing.offer?.studioOnly),
             offerName: existing.offer?.name,
             requireFuture: false,
+            enforceStrictHours: false,
             excludeBookingId: existing.id,
           }
         );
@@ -1914,11 +2123,11 @@ export class StudioBookingService {
   }
 
   /**
-   * Demande de modification de date/créneau par le client (règle stricte des 24h).
-   * - Refuse avec 400 RESCHEDULE_WINDOW_CLOSED si la séance actuelle est à <= 24h.
+   * Demande de modification de date/créneau par le client (règle stricte des 72h ouvrées, lun.–ven.).
+   * - Refuse avec 400 RESCHEDULE_WINDOW_CLOSED si la séance actuelle est à < 72h ouvrées (sam./dim. exclus).
    * - Vérifie que le(s) nouveau(x) créneau(x) sont libres et éligibles.
    * - Repasse le statut à RESCHEDULED (en attente de confirmation équipe).
-   * - Envoie un email à toutes les parties (client, équipe studio, membre assigné).
+   * - Envoie un email + notification in-app/push à toutes les parties (client, équipe studio, membre assigné).
    */
   static async rescheduleMyBooking(
     id: string,
@@ -2001,8 +2210,20 @@ export class StudioBookingService {
 
     const nextDurationHours =
       input.durationHours !== undefined ? input.durationHours : existing.durationHours;
+    if (
+      existing.needType === StudioBookingNeed.STUDIO_VISIT &&
+      nextDurationHours !== null &&
+      nextDurationHours !== undefined &&
+      (nextDurationHours < VISIT_MIN_DURATION_HOURS || nextDurationHours > VISIT_MAX_DURATION_HOURS)
+    ) {
+      const err: any = new Error(VISIT_DURATION_ERROR_MESSAGE);
+      err.code = "INVALID_VISIT_DURATION";
+      err.statusCode = 400;
+      throw err;
+    }
     const effectiveDuration =
-      nextDurationHours ?? (existing.needType === StudioBookingNeed.STUDIO_VISIT ? 0.5 : 1);
+      nextDurationHours ??
+      (existing.needType === StudioBookingNeed.STUDIO_VISIT ? VISIT_DEFAULT_DURATION_HOURS : 1);
 
     let nextPreferredDate = existing.preferredDate;
     let nextTimeSlot = existing.timeSlot;
@@ -2010,7 +2231,7 @@ export class StudioBookingService {
     const changes: string[] = [];
 
     if (hasIncomingSessions) {
-      // Vérifier la règle stricte des 24h sur chaque séance existante modifiée ou supprimée
+      // Vérifier la règle stricte des 72h ouvrées sur chaque séance existante modifiée ou supprimée
       const unchangedIndexes = new Set<number>();
       for (let i = 0; i < existingSessions.length; i++) {
         const oldS = existingSessions[i];
@@ -2033,12 +2254,12 @@ export class StudioBookingService {
         if (isSame) {
           unchangedIndexes.add(i);
         } else {
-          assertSessionOutside24hWindow(oldS.date, oldS.timeSlot, nowMs);
+          assertSessionOutsideRescheduleWindow(oldS.date, oldS.timeSlot, nowMs);
         }
       }
 
       if (existingSessions.length === 0 && existing.preferredDate) {
-        assertSessionOutside24hWindow(existing.preferredDate, existing.timeSlot, nowMs);
+        assertSessionOutsideRescheduleWindow(existing.preferredDate, existing.timeSlot, nowMs);
       }
 
       const normalized = await validateAndNormalizeScheduledSessions(input.scheduledSessions!, {
@@ -2047,6 +2268,8 @@ export class StudioBookingService {
         studioOnly: Boolean(existing.offer?.studioOnly),
         offerName: existing.offer?.name,
         requireFuture: true,
+        isVisit: existing.needType === StudioBookingNeed.STUDIO_VISIT,
+        enforceStrictHours: true,
         excludeBookingId: existing.id,
         skipFutureCheckIndexes: unchangedIndexes,
       });
@@ -2071,7 +2294,7 @@ export class StudioBookingService {
       }
 
       const targetSession = existingSessions[idx];
-      assertSessionOutside24hWindow(targetSession.date, targetSession.timeSlot, nowMs);
+      assertSessionOutsideRescheduleWindow(targetSession.date, targetSession.timeSlot, nowMs);
 
       const updatedSession: ScheduledSession = {
         ...targetSession,
@@ -2095,6 +2318,8 @@ export class StudioBookingService {
         studioOnly: Boolean(existing.offer?.studioOnly),
         offerName: existing.offer?.name,
         requireFuture: true,
+        isVisit: existing.needType === StudioBookingNeed.STUDIO_VISIT,
+        enforceStrictHours: true,
         excludeBookingId: existing.id,
         skipFutureCheckIndexes: unchangedIndexes,
       });
@@ -2109,10 +2334,10 @@ export class StudioBookingService {
         `${label} : ${targetSession.date} (${targetSession.timeSlot}) → ${updatedSession.date} (${updatedSession.timeSlot})`
       );
     } else {
-      // Modification du créneau principal (règle stricte des 24h sur la séance actuelle)
-      assertSessionOutside24hWindow(existing.preferredDate, existing.timeSlot, nowMs);
+      // Modification du créneau principal (règle stricte des 72h ouvrées sur la séance actuelle)
+      assertSessionOutsideRescheduleWindow(existing.preferredDate, existing.timeSlot, nowMs);
       if (existingSessions.length === 1) {
-        assertSessionOutside24hWindow(existingSessions[0].date, existingSessions[0].timeSlot, nowMs);
+        assertSessionOutsideRescheduleWindow(existingSessions[0].date, existingSessions[0].timeSlot, nowMs);
       }
 
       const targetDate = input.preferredDate?.trim() || existing.preferredDate;
@@ -2125,14 +2350,16 @@ export class StudioBookingService {
         throw err;
       }
 
-      if (targetSlot) {
+      if (targetSlot || targetDate) {
         await assertSlotNotConflicting({
           date: targetDate,
-          timeSlot: targetSlot,
+          timeSlot: targetSlot || "FLEXIBLE",
           durationHours: effectiveDuration,
           roomKey: nextStudioLocation ?? "STUDIO_PRINCIPAL",
           excludeBookingId: existing.id,
           requireFuture: true,
+          isVisit: existing.needType === StudioBookingNeed.STUDIO_VISIT,
+          enforceStrictHours: true,
         });
       }
 
@@ -2230,21 +2457,47 @@ export class StudioBookingService {
     });
     if (!existing) {
       const err: any = new Error("Réservation introuvable");
+      err.code = "NOT_FOUND";
       err.statusCode = 404;
       throw err;
     }
     await this.assertBookingOwner(existing, userId);
     if (
-      existing.status !== StudioBookingStatus.PENDING &&
-      existing.status !== StudioBookingStatus.REVIEWING
+      existing.status === StudioBookingStatus.CANCELLED ||
+      existing.status === StudioBookingStatus.COMPLETED
     ) {
-      const err: any = new Error("Seule une demande en attente peut être annulée en ligne.");
+      const err: any = new Error("Cette réservation est déjà annulée ou terminée.");
+      err.code = "CANNOT_CANCEL";
       err.statusCode = 400;
       throw err;
     }
+
+    const nowDate = new Date();
+    const sessions = parseScheduledSessions(existing.scheduledSessions);
+    const earliestSession = pickEarliestSession(sessions);
+    const refStart = earliestSession
+      ? getSessionStartUtc(earliestSession.date, earliestSession.timeSlot)
+      : getSessionStartUtc(existing.preferredDate, existing.timeSlot);
+    const businessHoursUntil = refStart ? getBusinessHoursUntil(refStart, nowDate) : null;
+    const isVisit = existing.needType === StudioBookingNeed.STUDIO_VISIT;
+    const isLateCancellation =
+      !isVisit &&
+      businessHoursUntil !== null &&
+      businessHoursUntil < CANCEL_FREE_MIN_BUSINESS_HOURS;
+
+    const lateNote = isLateCancellation
+      ? `[Annulation tardive < 48h ouvrées] Séance décomptée (${Math.round(businessHoursUntil! * 10) / 10}h ouvrées avant la séance).`
+      : null;
+    const nextAdminNotes = lateNote
+      ? [existing.adminNotes, lateNote].filter(Boolean).join("\n")
+      : existing.adminNotes;
+
     const updated = await prisma.studioBooking.update({
       where: { id },
-      data: { status: StudioBookingStatus.CANCELLED },
+      data: {
+        status: StudioBookingStatus.CANCELLED,
+        ...(lateNote ? { adminNotes: nextAdminNotes } : {}),
+      },
       include: {
         offer: true,
         assignedTo: {
@@ -2253,13 +2506,20 @@ export class StudioBookingService {
       },
     });
 
+    const cancelChanges = [
+      `Statut : ${STATUS_META[existing.status]?.label ?? existing.status} → ${STATUS_META[StudioBookingStatus.CANCELLED].label}`,
+      ...(isLateCancellation
+        ? [
+            "Annulation à moins de 48h ouvrées (lundi à vendredi, hors week-end) — séance décomptée",
+          ]
+        : []),
+    ];
+
     await notifyAllPartiesOfModification({
       booking: updated,
       modifiedBy: "CLIENT",
       actorLabel: updated.contactName,
-      changes: [
-        `Statut : ${STATUS_META[existing.status]?.label ?? existing.status} → ${STATUS_META[StudioBookingStatus.CANCELLED].label}`,
-      ],
+      changes: cancelChanges,
     });
 
     return {
@@ -2267,6 +2527,11 @@ export class StudioBookingService {
       needLabel: NEED_LABELS[updated.needType] ?? updated.needType,
       statusLabel: STATUS_META[updated.status]?.label ?? updated.status,
       spaceLabel: getStudioSpaceLabel(updated.studioLocation),
+      lateCancellation: isLateCancellation,
+      sessionDeducted: isLateCancellation,
+      cancellationPolicyApplied: isLateCancellation
+        ? "DEDUCTED_UNDER_48H_BUSINESS"
+        : "FREE_OVER_48H_BUSINESS",
       ...getRescheduleEligibility(updated),
     };
   }
@@ -2334,6 +2599,7 @@ export class StudioBookingService {
       await this.assertBookingOwner(booking, userId);
     }
 
+    const sessions = parseScheduledSessions(booking.scheduledSessions);
     const buffer = generateStudioInvoicePdf({
       reference: booking.reference,
       createdAt: booking.createdAt.toLocaleDateString("fr-FR"),
@@ -2341,18 +2607,36 @@ export class StudioBookingService {
       email: booking.email,
       phone: `${booking.countryCode || "+223"} ${booking.phone}`.trim(),
       company: booking.company,
+      podcastName: booking.podcastName,
       offerName: booking.offer?.name,
+      offerPrice: booking.offer?.price,
+      offerUnit: booking.offer?.unit,
       needType: booking.needType,
+      needLabel: NEED_LABELS[booking.needType] ?? booking.needType,
       studioLocation: getStudioSpaceLabel(booking.studioLocation),
       preferredDate: booking.preferredDate,
       timeSlot: booking.timeSlot,
       durationHours: booking.durationHours,
+      scheduledSessions: sessions,
+      participantsCount: booking.participantsCount,
+      shootingNeeds: booking.shootingNeeds,
+      snippetsCount: booking.snippetsCount,
+      aspectRatios: booking.aspectRatios,
+      subtitlesNeeded: booking.subtitlesNeeded,
+      coachingGoal: booking.coachingGoal,
+      expectedResult: booking.expectedResult,
       estimatedPrice: booking.estimatedPrice,
+      currency: booking.currency,
       depositAmount: booking.depositAmount,
       depositStatus: booking.depositStatus,
       depositMethod: booking.depositMethod,
       depositRef: booking.depositRef,
+      depositPaidAt: booking.depositPaidAt
+        ? booking.depositPaidAt.toLocaleDateString("fr-FR")
+        : null,
       status: booking.status,
+      statusLabel: STATUS_META[booking.status]?.label ?? booking.status,
+      notes: booking.notes,
     });
 
     return { reference: booking.reference, buffer };

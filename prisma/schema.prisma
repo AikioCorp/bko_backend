@@ -349,8 +349,9 @@ model User {
   // Monétisation & Abonnements
   subscriptions          UserSubscription[]
   paymentTransactions    PaymentTransaction[]
-  studioBookings         StudioBooking[]    @relation("StudioBookingRequester")
-  assignedStudioBookings StudioBooking[]    @relation("StudioBookingAssignee")
+  studioBookings         StudioBooking[]     @relation("StudioBookingRequester")
+  assignedStudioBookings StudioBooking[]     @relation("StudioBookingAssignee")
+  studioBookingDraft     StudioBookingDraft?
   showSuggestions        ShowSuggestion[]
   creatorTips         CreatorTip[]
   giftPassesBought    GiftPass[]       @relation("GiftBuyer")
@@ -1537,17 +1538,21 @@ model AuditLog {
 
 // Notifications dans l'application (cloche du site, du studio et de la console).
 model Notification {
-  id        String    @id @default(cuid())
-  userId    String
-  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
-  type      String // ex. EPISODE_APPROVED, EPISODE_REJECTED, NEW_EPISODE, MEDIA_FAILED…
-  title     String
-  body      String?   @db.Text
-  link      String? // chemin interne du site (ex. /studio/episodes/xxx/edit)
-  readAt    DateTime?
-  createdAt DateTime  @default(now())
+  id          String    @id @default(cuid())
+  userId      String
+  user        User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  type        String // ex. STUDIO_BOOKING_CONFIRMED, EPISODE_APPROVED, NEW_EPISODE, TEAM_MEMBER_ADDED…
+  category    String    @default("SYSTEM") // STUDIO, EPISODE, PODCAST, TEAM, ACCOUNT, SUPPORT, CAMPAIGN, SYSTEM
+  title       String
+  body        String?   @db.Text
+  link        String? // chemin interne du site (rétro-compatibilité)
+  actionUrl   String? // chemin interne canonique pour rediriger directement vers l'élément concerné
+  actionLabel String? // libellé du bouton d'action (ex. "Voir ma réservation", "Ouvrir l'émission")
+  readAt      DateTime?
+  createdAt   DateTime  @default(now())
 
   @@index([userId, readAt, createdAt])
+  @@index([userId, category, createdAt])
 }
 
 // ======================================================
@@ -1573,11 +1578,12 @@ model StudioOffer {
   features      String[]
   isPopular     Boolean         @default(false)
   iconName      String?
-  isActive      Boolean         @default(true)
-  order         Int             @default(0)
-  createdAt     DateTime        @default(now())
-  updatedAt     DateTime        @updatedAt
+  isActive      Boolean              @default(true)
+  order         Int                  @default(0)
+  createdAt     DateTime             @default(now())
+  updatedAt     DateTime             @updatedAt
   bookings      StudioBooking[]
+  drafts        StudioBookingDraft[]
 }
 
 // --- NOUVEAUX MODÈLES: LIKES, COMMENTAIRES & NOTES ---
@@ -1785,6 +1791,38 @@ model StudioBooking {
   @@index([userId])
   @@index([preferredDate, studioLocation, status])
   @@index([assignedToId])
+}
+
+model StudioBookingDraft {
+  id                String             @id @default(cuid())
+  userId            String             @unique
+  user              User               @relation(fields: [userId], references: [id], onDelete: Cascade)
+  needType          StudioBookingNeed?
+  offerId           String?
+  offer             StudioOffer?       @relation(fields: [offerId], references: [id], onDelete: SetNull)
+  studioLocation    String?
+  preferredDate     String?            // Date principale sélectionnée (YYYY-MM-DD)
+  timeSlot          String?            // Créneau horaire sélectionné
+  durationHours     Float?             // Durée sélectionnée en heures
+  scheduledSessions Json?              // Séances/dates choisies (packs / multi-dates)
+  items             Json?              // Panier / cumul d'offres et options [{ id?, offerId?, name, unitPrice?, quantity, subtotal?, type? }]
+  options           Json?              // Options choisies (teaser, reels, générique, sous-titres, participants...)
+  estimatedTotal    Int?               // Cumul estimé en FCFA
+  estimatedPrice    String?            // Montant estimé formaté (ex: "85 000 FCFA")
+  currency          String             @default("XOF")
+  contactName       String?
+  podcastName       String?
+  company           String?
+  email             String?
+  phone             String?
+  countryCode       String?            @default("+223")
+  notes             String?            @db.Text
+  formData          Json?              // État complémentaire du formulaire (étape courante, etc.)
+  reminderSentAt    DateTime?          // Horodatage de l'email unique de relance douce après 24h
+  createdAt         DateTime           @default(now())
+  updatedAt         DateTime           @updatedAt
+
+  @@index([updatedAt, reminderSentAt])
 }
 
 // ======================================================

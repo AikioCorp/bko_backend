@@ -183,9 +183,15 @@ export class PushNotificationService {
           },
           data: {
             click_action: "FLUTTER_NOTIFICATION_CLICK",
-            route: payload.route || "/",
-            link: payload.route || "/",
+            route: payload.route || "/notifications",
+            link: payload.route || "/notifications",
+            actionUrl: payload.route || "/notifications",
             ...(payload.data || {}),
+          },
+          webpush: {
+            fcmOptions: {
+              link: payload.route || "/notifications",
+            },
           },
           android: {
             priority: "high",

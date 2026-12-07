@@ -229,12 +229,15 @@ export class StudioBookingController {
     try {
       if (!req.user) return sendError(res, "Authentification requise", "UNAUTHORIZED", 401);
       const updated = await StudioBookingService.cancelMyBooking(req.params.id, req.user.id);
-      return sendSuccess(res, updated, "Demande annulée avec succès");
+      const message = updated.lateCancellation
+        ? "Annulation enregistrée (moins de 48h ouvrées avant la séance : séance décomptée)"
+        : "Réservation annulée avec succès";
+      return sendSuccess(res, updated, message);
     } catch (error: any) {
       return sendError(
         res,
         error.message || "Impossible d'annuler cette réservation",
-        "CANCEL_ERROR",
+        error?.code || "CANCEL_ERROR",
         error?.statusCode || 400
       );
     }

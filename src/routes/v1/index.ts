@@ -30,6 +30,7 @@ import { CollectionController } from "../../modules/collections/collection.contr
 import { ClaimController } from "../../modules/claims/claim.controller.js";
 import { TranscriptController } from "../../modules/transcripts/transcript.controller.js";
 import { NotificationController } from "../../modules/notifications/notification.controller.js";
+import { notificationRouter } from "../../modules/notifications/notification.routes.js";
 import { AdvisorController } from "../../modules/advisor/advisor.controller.js";
 import { CreatorManageController } from "../../modules/creator/creator-manage.controller.js";
 import { AdminRssController } from "../../modules/admin/admin-rss.controller.js";
@@ -195,6 +196,9 @@ router.delete("/admin/subscription-plans/:id", authenticateToken, requirePermiss
 router.get("/me/notifications", authenticateToken, NotificationController.list);
 router.get("/me/notifications/unread-count", authenticateToken, NotificationController.unreadCount);
 router.post("/me/notifications/read", authenticateToken, NotificationController.markRead);
+router.patch("/me/notifications/read-all", authenticateToken, NotificationController.markAllRead);
+router.patch("/me/notifications/:id/read", authenticateToken, NotificationController.markOneRead);
+router.use(notificationRouter);
 router.delete("/me/notifications/:id", authenticateToken, NotificationController.delete);
 router.delete("/me/notifications", authenticateToken, NotificationController.clearAll);
 router.post("/me/push-token", authenticateToken, NotificationController.registerPushToken);

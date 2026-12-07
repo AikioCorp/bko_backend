@@ -1,7 +1,11 @@
 import { Response } from "express";
 import crypto from "node:crypto";
 import { z } from "zod";
-import { NotificationService } from "../../services/notification.service.js";
+import {
+  NOTIFICATION_CATEGORIES,
+  NotificationCategory,
+  NotificationService,
+} from "../../services/notification.service.js";
 import { sendSuccess, sendError } from "../../utils/response.js";
 import { AuthenticatedRequest } from "../../middlewares/auth.middleware.js";
 
@@ -19,19 +23,60 @@ function isAutomationOrAdminAuthorized(req: any): boolean {
   return roles.some((r) => ["ADMIN", "SUPER_ADMIN"].includes(String(r).toUpperCase()));
 }
 
-const fail = (res: Response, e: unknown) => {
+const fail = (res: Response, e: any) => {
   if (e instanceof z.ZodError) return sendError(res, "Données invalides", "VALIDATION_ERROR", 400);
+  if (e?.statusCode === 404 || e?.code === "NOT_FOUND") {
+    return sendError(res, e.message || "Notification introuvable", "NOT_FOUND", 404);
+  }
   console.error("[notifications]", e);
   return sendError(res, "Une erreur inattendue est survenue.");
 };
+
+const parseBooleanQuery = z
+  .union([z.boolean(), z.string()])
+  .optional()
+  .transform((v) => {
+    if (typeof v === "boolean") return v;
+    if (typeof v === "string") {
+      const lower = v.trim().toLowerCase();
+      if (lower === "true" || lower === "1") return true;
+      if (lower === "false" || lower === "0" || lower === "") return false;
+    }
+    return undefined;
+  });
 
 export class NotificationController {
   static async list(req: AuthenticatedRequest, res: Response) {
     try {
       const q = z
-        .object({ limit: z.coerce.number().int().min(1).max(50).default(20), before: z.string().datetime().optional() })
+        .object({
+          limit: z.coerce.number().int().min(1).max(50).default(20),
+          page: z.coerce.number().int().min(1).default(1),
+          before: z.string().datetime().optional(),
+          unreadOnly: parseBooleanQuery,
+          category: z
+            .string()
+            .optional()
+            .transform((v) => (v ? v.trim().toUpperCase() : undefined))
+            .refine(
+              (v) => !v || (NOTIFICATION_CATEGORIES as readonly string[]).includes(v),
+              "Catégorie de notification invalide"
+            ),
+          type: z.string().max(80).optional(),
+        })
         .parse(req.query);
-      return sendSuccess(res, await NotificationService.list(req.user!.id, q.limit, q.before));
+
+      return sendSuccess(
+        res,
+        await NotificationService.list(req.user!.id, {
+          limit: q.limit,
+          page: q.page,
+          before: q.before,
+          unreadOnly: q.unreadOnly,
+          category: q.category as NotificationCategory | undefined,
+          type: q.type?.trim() || undefined,
+        })
+      );
     } catch (e) {
       return fail(res, e);
     }
@@ -39,7 +84,45 @@ export class NotificationController {
 
   static async unreadCount(req: AuthenticatedRequest, res: Response) {
     try {
-      return sendSuccess(res, { unread: await NotificationService.unreadCount(req.user!.id) });
+      const count = await NotificationService.unreadCount(req.user!.id);
+      return sendSuccess(res, { unread: count, unreadCount: count });
+    } catch (e) {
+      return fail(res, e);
+    }
+  }
+
+  static async markOneRead(req: AuthenticatedRequest, res: Response) {
+    try {
+      const id = req.params.id;
+      if (!id) return sendError(res, "Identifiant requis", "BAD_REQUEST", 400);
+      return sendSuccess(res, await NotificationService.markOneRead(req.user!.id, id));
+    } catch (e) {
+      return fail(res, e);
+    }
+  }
+
+  static async markAllRead(req: AuthenticatedRequest, res: Response) {
+    try {
+      const rawCategory =
+        typeof req.body?.category === "string"
+          ? req.body.category
+          : typeof req.query?.category === "string"
+            ? req.query.category
+            : undefined;
+      const category = rawCategory
+        ? rawCategory.trim().toUpperCase()
+        : undefined;
+      if (category && !(NOTIFICATION_CATEGORIES as readonly string[]).includes(category)) {
+        return sendError(res, "Catégorie de notification invalide", "VALIDATION_ERROR", 400);
+      }
+      return sendSuccess(
+        res,
+        await NotificationService.markRead(
+          req.user!.id,
+          undefined,
+          category as NotificationCategory | undefined
+        )
+      );
     } catch (e) {
       return fail(res, e);
     }
@@ -47,8 +130,13 @@ export class NotificationController {
 
   static async markRead(req: AuthenticatedRequest, res: Response) {
     try {
-      const b = z.object({ ids: z.array(z.string().min(1).max(64)).max(100).optional() }).parse(req.body ?? {});
-      return sendSuccess(res, await NotificationService.markRead(req.user!.id, b.ids));
+      const b = z
+        .object({
+          ids: z.array(z.string().min(1).max(64)).max(100).optional(),
+          category: z.enum(NOTIFICATION_CATEGORIES).optional(),
+        })
+        .parse(req.body ?? {});
+      return sendSuccess(res, await NotificationService.markRead(req.user!.id, b.ids, b.category));
     } catch (e) {
       return fail(res, e);
     }
@@ -123,6 +211,8 @@ export class NotificationController {
         title: z.string().min(1).max(200),
         body: z.string().min(1).max(1000),
         link: z.string().optional(),
+        actionUrl: z.string().optional(),
+        actionLabel: z.string().max(80).optional(),
         type: z.string().default("CAMPAIGN"),
         sendEmail: z.boolean().default(false),
         sendPush: z.boolean().default(true),
@@ -173,12 +263,16 @@ export class NotificationController {
           targetUserIds,
           {
             type: data.type,
+            category: "CAMPAIGN",
             title: data.title,
             body: data.body,
-            link: data.link,
+            link: data.actionUrl || data.link,
+            actionUrl: data.actionUrl || data.link,
+            actionLabel: data.actionLabel,
           },
           {
             email: data.sendEmail,
+            push: data.sendPush,
           }
         );
       }
