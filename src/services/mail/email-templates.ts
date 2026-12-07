@@ -421,4 +421,577 @@ export const Emails = {
       text: text("Bienvenue sur Bamako Podcast", paragraphs),
     };
   },
+
+  studioBookingClientConfirmation(
+    to: string,
+    o: {
+      reference: string;
+      contactName: string;
+      needLabel: string;
+      isVisit?: boolean;
+      offerName?: string | null;
+      spaceLabel: string;
+      preferredDate?: string | null;
+      timeSlot?: string | null;
+      durationLabel?: string | null;
+      scheduledSessionsSummary?: string[];
+      optionsSummary?: string[];
+      estimatedPrice?: string | null;
+      notes?: string | null;
+    }
+  ): Mail {
+    const trackingUrl = `${APP_URL}/tarifs`;
+    const rows: Array<[string, string]> = [
+      ["Référence", o.reference],
+      ["Type", o.needLabel],
+    ];
+    if (o.offerName) rows.push(["Formule", o.offerName]);
+    rows.push(["Espace", o.spaceLabel]);
+    if (o.preferredDate) rows.push(["Date souhaitée", o.preferredDate]);
+    if (o.timeSlot) rows.push(["Créneau", o.timeSlot]);
+    if (o.durationLabel) rows.push(["Durée", o.durationLabel]);
+    if (o.optionsSummary && o.optionsSummary.length > 0) {
+      rows.push(["Options", o.optionsSummary.join(", ")]);
+    }
+    if (o.estimatedPrice) rows.push(["Total estimé", o.estimatedPrice]);
+
+    const rowsHtml = rows
+      .map(
+        ([k, v]) => `
+        <tr>
+          <td style="padding: 8px 12px; font-size: 13px; color: #A1A1AA; border-bottom: 1px solid #27272A; width: 38%;">${esc(k)}</td>
+          <td style="padding: 8px 12px; font-size: 13px; font-weight: 600; color: #FFFFFF; border-bottom: 1px solid #27272A;">${esc(v)}</td>
+        </tr>`
+      )
+      .join("");
+
+    const sessionsHtml =
+      o.scheduledSessionsSummary && o.scheduledSessionsSummary.length > 0
+        ? `<div style="background-color: #18181B; border: 1px solid #27272A; border-radius: 10px; padding: 12px 14px; margin: 14px 0;">
+             <p style="margin: 0 0 8px 0; font-size: 12px; font-weight: 700; color: #FFBF00; text-transform: uppercase;">Jours de tournage sélectionnés</p>
+             <ul style="margin: 0; padding-left: 18px; color: #F4F4F5; font-size: 13px; line-height: 1.6;">
+               ${o.scheduledSessionsSummary.map((s) => `<li>${esc(s)}</li>`).join("")}
+             </ul>
+           </div>`
+        : "";
+
+    const title = o.isVisit
+      ? "Demande de visite Studio reçue"
+      : "Demande de réservation reçue";
+
+    const intro = o.isVisit
+      ? "Nous avons bien reçu votre demande de visite gratuite du studio Bamako Podcast. Elle est actuellement en attente de confirmation par notre équipe."
+      : "Nous avons bien reçu votre demande de réservation studio. Elle est actuellement en attente de confirmation par notre équipe.";
+
+    const contentHtml = `
+      <p style="margin: 0 0 14px 0; font-size: 15px; line-height: 1.65; color: #D4D4D8;">
+        Bonjour <strong>${esc(o.contactName)}</strong>,
+      </p>
+      <p style="margin: 0 0 18px 0; font-size: 15px; line-height: 1.65; color: #D4D4D8;">
+        ${esc(intro)}
+      </p>
+      <table role="presentation" width="100%" border="0" cellpadding="0" cellspacing="0" style="background-color: #1C1C1F; border: 1px solid #27272A; border-radius: 12px; overflow: hidden; margin: 16px 0;">
+        ${rowsHtml}
+      </table>
+      ${sessionsHtml}
+      ${
+        o.notes
+          ? `<div style="background-color: #18181B; border-left: 3px solid #FFBF00; border-radius: 8px; padding: 12px 14px; margin: 14px 0;">
+               <p style="margin: 0 0 4px 0; font-size: 12px; font-weight: 700; color: #FFBF00; text-transform: uppercase;">Votre message</p>
+               <p style="margin: 0; font-size: 13px; line-height: 1.5; color: #D4D4D8; white-space: pre-line;">${esc(o.notes)}</p>
+             </div>`
+          : ""
+      }
+      <p style="margin: 16px 0 0 0; font-size: 13px; line-height: 1.6; color: #A1A1AA;">
+        Notre équipe vérifie le planning et vous confirmera votre créneau sous 24h par email ou téléphone/WhatsApp. Vos créneaux restent modifiables en ligne jusqu'à 24h avant chaque séance.
+      </p>
+    `;
+
+    const paragraphs = [
+      `Bonjour ${o.contactName},`,
+      intro,
+      ...rows.map(([k, v]) => `${k} : ${v}`),
+      ...(o.scheduledSessionsSummary && o.scheduledSessionsSummary.length > 0
+        ? ["", "Jours de tournage sélectionnés :", ...o.scheduledSessionsSummary.map((s) => `- ${s}`)]
+        : []),
+      ...(o.notes ? [`Votre message : ${o.notes}`] : []),
+      "Notre équipe vérifie le planning et vous confirmera votre créneau sous 24h par email ou WhatsApp. Vos créneaux restent modifiables en ligne jusqu'à 24h avant chaque séance.",
+    ];
+
+    const htmlContent = emailShell({
+      preheader: `${title} — Référence ${o.reference}`,
+      badge: o.isVisit ? "VISITE STUDIO" : "RÉSERVATION STUDIO",
+      title,
+      contentHtml,
+      cta: { label: "Suivre ma demande", url: trackingUrl },
+      footerNote: "Cet accusé de réception fait suite à votre demande sur Bamako Podcast Studio.",
+    });
+
+    return {
+      to,
+      subject: `${title} — Référence ${o.reference}`,
+      html: htmlContent,
+      text: text(title, paragraphs, trackingUrl),
+    };
+  },
+
+  studioBookingTeamNotification(
+    to: string,
+    o: {
+      reference: string;
+      needLabel: string;
+      isVisit?: boolean;
+      offerName?: string | null;
+      spaceLabel: string;
+      preferredDate?: string | null;
+      timeSlot?: string | null;
+      durationLabel?: string | null;
+      scheduledSessionsSummary?: string[];
+      optionsSummary?: string[];
+      estimatedPrice?: string | null;
+      contactName: string;
+      podcastName?: string | null;
+      company?: string | null;
+      clientEmail: string;
+      clientPhone: string;
+      notes?: string | null;
+    }
+  ): Mail {
+    const adminUrl = `${APP_URL}/admin/studio`;
+    const bookingRows: Array<[string, string]> = [
+      ["Référence", o.reference],
+      ["Type", o.needLabel],
+    ];
+    if (o.offerName) bookingRows.push(["Formule", o.offerName]);
+    bookingRows.push(["Espace", o.spaceLabel]);
+    if (o.preferredDate) bookingRows.push(["Date souhaitée", o.preferredDate]);
+    if (o.timeSlot) bookingRows.push(["Créneau", o.timeSlot]);
+    if (o.durationLabel) bookingRows.push(["Durée", o.durationLabel]);
+    if (o.optionsSummary && o.optionsSummary.length > 0) {
+      bookingRows.push(["Options", o.optionsSummary.join(", ")]);
+    }
+    bookingRows.push(["Total estimé", o.estimatedPrice || (o.isVisit ? "Gratuit" : "Sur devis")]);
+
+    const clientRows: Array<[string, string]> = [
+      ["Nom", o.contactName],
+      ["Email", o.clientEmail],
+      ["Téléphone", o.clientPhone],
+    ];
+    if (o.podcastName) clientRows.push(["Podcast / Émission", o.podcastName]);
+    if (o.company) clientRows.push(["Organisation", o.company]);
+
+    const renderTable = (rows: Array<[string, string]>) =>
+      rows
+        .map(
+          ([k, v]) => `
+          <tr>
+            <td style="padding: 8px 12px; font-size: 13px; color: #A1A1AA; border-bottom: 1px solid #27272A; width: 38%;">${esc(k)}</td>
+            <td style="padding: 8px 12px; font-size: 13px; font-weight: 600; color: #FFFFFF; border-bottom: 1px solid #27272A;">${esc(v)}</td>
+          </tr>`
+        )
+        .join("");
+
+    const sessionsHtml =
+      o.scheduledSessionsSummary && o.scheduledSessionsSummary.length > 0
+        ? `<div style="background-color: #18181B; border: 1px solid #27272A; border-radius: 10px; padding: 12px 14px; margin: 0 0 18px 0;">
+             <p style="margin: 0 0 8px 0; font-size: 12px; font-weight: 700; color: #FFBF00; text-transform: uppercase;">Jours de tournage choisis</p>
+             <ul style="margin: 0; padding-left: 18px; color: #F4F4F5; font-size: 13px; line-height: 1.6;">
+               ${o.scheduledSessionsSummary.map((s) => `<li>${esc(s)}</li>`).join("")}
+             </ul>
+           </div>`
+        : "";
+
+    const title = o.isVisit
+      ? `Nouvelle demande de visite (${o.reference})`
+      : `Nouvelle réservation Studio (${o.reference})`;
+
+    const contentHtml = `
+      <p style="margin: 0 0 16px 0; font-size: 14px; line-height: 1.6; color: #D4D4D8;">
+        Une nouvelle demande vient d'être enregistrée et attend la confirmation de l'équipe.
+      </p>
+      <p style="margin: 0 0 8px 0; font-size: 12px; font-weight: 700; color: #FFBF00; text-transform: uppercase; letter-spacing: 1px;">
+        Détails de la demande
+      </p>
+      <table role="presentation" width="100%" border="0" cellpadding="0" cellspacing="0" style="background-color: #1C1C1F; border: 1px solid #27272A; border-radius: 12px; overflow: hidden; margin: 0 0 18px 0;">
+        ${renderTable(bookingRows)}
+      </table>
+      ${sessionsHtml}
+      <p style="margin: 0 0 8px 0; font-size: 12px; font-weight: 700; color: #FFBF00; text-transform: uppercase; letter-spacing: 1px;">
+        Coordonnées client
+      </p>
+      <table role="presentation" width="100%" border="0" cellpadding="0" cellspacing="0" style="background-color: #1C1C1F; border: 1px solid #27272A; border-radius: 12px; overflow: hidden; margin: 0 0 16px 0;">
+        ${renderTable(clientRows)}
+      </table>
+      ${
+        o.notes
+          ? `<div style="background-color: #18181B; border-left: 3px solid #FFBF00; border-radius: 8px; padding: 12px 14px; margin: 14px 0;">
+               <p style="margin: 0 0 4px 0; font-size: 12px; font-weight: 700; color: #FFBF00; text-transform: uppercase;">Notes du client</p>
+               <p style="margin: 0; font-size: 13px; line-height: 1.5; color: #D4D4D8; white-space: pre-line;">${esc(o.notes)}</p>
+             </div>`
+          : ""
+      }
+    `;
+
+    const paragraphs = [
+      "Nouvelle demande studio à traiter :",
+      ...bookingRows.map(([k, v]) => `${k} : ${v}`),
+      ...(o.scheduledSessionsSummary && o.scheduledSessionsSummary.length > 0
+        ? ["", "Jours de tournage choisis :", ...o.scheduledSessionsSummary.map((s) => `- ${s}`)]
+        : []),
+      "",
+      "Coordonnées client :",
+      ...clientRows.map(([k, v]) => `${k} : ${v}`),
+      ...(o.notes ? ["", `Notes : ${o.notes}`] : []),
+    ];
+
+    const htmlContent = emailShell({
+      preheader: `${o.contactName} — ${o.spaceLabel} ${o.preferredDate ?? ""} ${o.timeSlot ?? ""}`.trim(),
+      badge: "ÉQUIPE STUDIO",
+      title,
+      contentHtml,
+      cta: { label: "Ouvrir le backoffice Studio", url: adminUrl },
+      footerNote: "Notification interne automatique — Bamako Podcast Studio.",
+    });
+
+    return {
+      to,
+      subject: `[Studio] ${o.isVisit ? "Demande de visite" : "Nouvelle réservation"} ${o.reference} — ${o.contactName}`,
+      html: htmlContent,
+      text: text(title, paragraphs, adminUrl),
+    };
+  },
+
+  studioBookingStatusUpdate(
+    to: string,
+    o: {
+      reference: string;
+      contactName: string;
+      status: string;
+      statusLabel: string;
+      statusColor: string;
+      needLabel: string;
+      offerName?: string | null;
+      spaceLabel: string;
+      preferredDate?: string | null;
+      timeSlot?: string | null;
+      durationLabel?: string | null;
+      scheduledSessionsSummary?: string[];
+      estimatedPrice?: string | null;
+      assignedToName?: string | null;
+      teamMessage?: string | null;
+    }
+  ): Mail {
+    const trackingUrl = `${APP_URL}/tarifs`;
+    const rows: Array<[string, string]> = [
+      ["Référence", o.reference],
+      ["Statut", o.statusLabel],
+      ["Type", o.needLabel],
+    ];
+    if (o.offerName) rows.push(["Formule", o.offerName]);
+    rows.push(["Espace", o.spaceLabel]);
+    if (o.preferredDate) rows.push(["Date", o.preferredDate]);
+    if (o.timeSlot) rows.push(["Créneau", o.timeSlot]);
+    if (o.durationLabel) rows.push(["Durée", o.durationLabel]);
+    if (o.estimatedPrice) rows.push(["Total estimé", o.estimatedPrice]);
+    if (o.assignedToName) rows.push(["Interlocuteur studio", o.assignedToName]);
+
+    const rowsHtml = rows
+      .map(
+        ([k, v]) => `
+        <tr>
+          <td style="padding: 8px 12px; font-size: 13px; color: #A1A1AA; border-bottom: 1px solid #27272A; width: 38%;">${esc(k)}</td>
+          <td style="padding: 8px 12px; font-size: 13px; font-weight: 600; color: #FFFFFF; border-bottom: 1px solid #27272A;">${esc(v)}</td>
+        </tr>`
+      )
+      .join("");
+
+    const sessionsHtml =
+      o.scheduledSessionsSummary && o.scheduledSessionsSummary.length > 0
+        ? `<div style="background-color: #18181B; border: 1px solid #27272A; border-radius: 10px; padding: 12px 14px; margin: 14px 0;">
+             <p style="margin: 0 0 8px 0; font-size: 12px; font-weight: 700; color: #FFBF00; text-transform: uppercase;">Jours de tournage planifiés</p>
+             <ul style="margin: 0; padding-left: 18px; color: #F4F4F5; font-size: 13px; line-height: 1.6;">
+               ${o.scheduledSessionsSummary.map((s) => `<li>${esc(s)}</li>`).join("")}
+             </ul>
+           </div>`
+        : "";
+
+    const title = `Réservation ${o.statusLabel} — ${o.reference}`;
+
+    const contentHtml = `
+      <p style="margin: 0 0 14px 0; font-size: 15px; line-height: 1.65; color: #D4D4D8;">
+        Bonjour <strong>${esc(o.contactName)}</strong>,
+      </p>
+      <div style="text-align: center; margin: 16px 0 20px 0;">
+        <span style="display: inline-block; padding: 8px 18px; border-radius: 999px; background-color: #1C1C1F; border: 1px solid ${esc(o.statusColor)}; color: ${esc(o.statusColor)}; font-size: 13px; font-weight: 700; letter-spacing: 0.5px;">
+          Statut : ${esc(o.statusLabel)}
+        </span>
+      </div>
+      ${
+        o.teamMessage
+          ? `<div style="background-color: #18181B; border-left: 3px solid ${esc(o.statusColor)}; border-radius: 8px; padding: 14px 16px; margin: 0 0 18px 0;">
+               <p style="margin: 0 0 6px 0; font-size: 12px; font-weight: 700; color: #FFBF00; text-transform: uppercase;">Message de l'équipe Bamako Podcast</p>
+               <p style="margin: 0; font-size: 14px; line-height: 1.6; color: #F4F4F5; white-space: pre-line;">${esc(o.teamMessage)}</p>
+             </div>`
+          : ""
+      }
+      <table role="presentation" width="100%" border="0" cellpadding="0" cellspacing="0" style="background-color: #1C1C1F; border: 1px solid #27272A; border-radius: 12px; overflow: hidden; margin: 12px 0;">
+        ${rowsHtml}
+      </table>
+      ${sessionsHtml}
+      <p style="margin: 16px 0 0 0; font-size: 13px; line-height: 1.6; color: #A1A1AA;">
+        Pour toute question ou ajustement, vous pouvez répondre à cet email ou consulter vos réservations depuis votre espace Bamako Podcast.
+      </p>
+    `;
+
+    const paragraphs = [
+      `Bonjour ${o.contactName},`,
+      `Le statut de votre demande studio (${o.reference}) est désormais : ${o.statusLabel}.`,
+      ...(o.teamMessage ? ["", `Message de l'équipe : ${o.teamMessage}`, ""] : []),
+      ...rows.map(([k, v]) => `${k} : ${v}`),
+      ...(o.scheduledSessionsSummary && o.scheduledSessionsSummary.length > 0
+        ? ["", "Jours de tournage planifiés :", ...o.scheduledSessionsSummary.map((s) => `- ${s}`)]
+        : []),
+    ];
+
+    const htmlContent = emailShell({
+      preheader: `Statut ${o.statusLabel} pour votre demande ${o.reference}`,
+      badge: "MISE À JOUR STUDIO",
+      title,
+      contentHtml,
+      cta: { label: "Voir mes réservations", url: trackingUrl },
+      footerNote: "Mise à jour envoyée par l'équipe Bamako Podcast Studio.",
+    });
+
+    return {
+      to,
+      subject: `Studio Bamako Podcast — Demande ${o.statusLabel} (${o.reference})`,
+      html: htmlContent,
+      text: text(title, paragraphs, trackingUrl),
+    };
+  },
+
+  studioBookingModified(
+    to: string,
+    o: {
+      audience: "CLIENT" | "TEAM" | "ASSIGNEE";
+      modifiedBy: "CLIENT" | "ADMIN";
+      actorLabel?: string | null;
+      reference: string;
+      contactName: string;
+      clientEmail?: string | null;
+      clientPhone?: string | null;
+      podcastName?: string | null;
+      company?: string | null;
+      status: string;
+      statusLabel: string;
+      statusColor: string;
+      needLabel: string;
+      offerName?: string | null;
+      spaceLabel: string;
+      preferredDate?: string | null;
+      timeSlot?: string | null;
+      durationLabel?: string | null;
+      scheduledSessionsSummary?: string[];
+      estimatedPrice?: string | null;
+      assignedToName?: string | null;
+      changes: string[];
+      reason?: string | null;
+      teamMessage?: string | null;
+      adminNotes?: string | null;
+    }
+  ): Mail {
+    const isClientAudience = o.audience === "CLIENT";
+    const actionUrl = isClientAudience ? `${APP_URL}/tarifs` : `${APP_URL}/admin/studio`;
+    const ctaLabel = isClientAudience ? "Voir ma réservation" : "Ouvrir le backoffice Studio";
+
+    const originText =
+      o.modifiedBy === "CLIENT"
+        ? `Modification effectuée par le client (${o.actorLabel || o.contactName})`
+        : `Modification effectuée par l'équipe studio${o.actorLabel ? ` (${o.actorLabel})` : ""}`;
+
+    const greeting =
+      o.audience === "CLIENT"
+        ? `Bonjour ${o.contactName},`
+        : o.audience === "ASSIGNEE" && o.assignedToName
+          ? `Bonjour ${o.assignedToName},`
+          : "Bonjour l'équipe Studio,";
+
+    const intro =
+      o.audience === "CLIENT"
+        ? o.modifiedBy === "CLIENT"
+          ? "Votre demande de modification de créneau a bien été enregistrée. Notre équipe va reconfirmer votre nouveau planning."
+          : "Votre réservation studio a été mise à jour par notre équipe. Voici le récapitulatif des modifications :"
+        : o.audience === "ASSIGNEE"
+          ? `Une réservation qui vous est assignée (${o.reference}) vient d'être modifiée.`
+          : `La réservation studio ${o.reference} (${o.contactName}) vient d'être modifiée.`;
+
+    const rows: Array<[string, string]> = [
+      ["Référence", o.reference],
+      ["Statut actuel", o.statusLabel],
+      ["Origine", originText],
+      ["Type", o.needLabel],
+    ];
+    if (o.offerName) rows.push(["Formule / Pack", o.offerName]);
+    rows.push(["Espace", o.spaceLabel]);
+    if (o.preferredDate) rows.push(["Date principale", o.preferredDate]);
+    if (o.timeSlot) rows.push(["Créneau", o.timeSlot]);
+    if (o.durationLabel) rows.push(["Durée", o.durationLabel]);
+    if (o.estimatedPrice) rows.push(["Total estimé", o.estimatedPrice]);
+    if (o.assignedToName) rows.push(["Interlocuteur assigné", o.assignedToName]);
+
+    const renderTable = (tableRows: Array<[string, string]>) =>
+      tableRows
+        .map(
+          ([k, v]) => `
+          <tr>
+            <td style="padding: 8px 12px; font-size: 13px; color: #A1A1AA; border-bottom: 1px solid #27272A; width: 38%;">${esc(k)}</td>
+            <td style="padding: 8px 12px; font-size: 13px; font-weight: 600; color: #FFFFFF; border-bottom: 1px solid #27272A;">${esc(v)}</td>
+          </tr>`
+        )
+        .join("");
+
+    const changesHtml =
+      o.changes.length > 0
+        ? `<div style="background-color: #18181B; border-left: 3px solid #FFBF00; border-radius: 8px; padding: 12px 14px; margin: 14px 0;">
+             <p style="margin: 0 0 8px 0; font-size: 12px; font-weight: 700; color: #FFBF00; text-transform: uppercase;">Ce qui a changé</p>
+             <ul style="margin: 0; padding-left: 18px; color: #F4F4F5; font-size: 13px; line-height: 1.6;">
+               ${o.changes.map((c) => `<li>${esc(c)}</li>`).join("")}
+             </ul>
+           </div>`
+        : "";
+
+    const sessionsHtml =
+      o.scheduledSessionsSummary && o.scheduledSessionsSummary.length > 0
+        ? `<div style="background-color: #18181B; border: 1px solid #27272A; border-radius: 10px; padding: 12px 14px; margin: 14px 0;">
+             <p style="margin: 0 0 8px 0; font-size: 12px; font-weight: 700; color: #FFBF00; text-transform: uppercase;">Séances de tournage planifiées</p>
+             <ul style="margin: 0; padding-left: 18px; color: #F4F4F5; font-size: 13px; line-height: 1.6;">
+               ${o.scheduledSessionsSummary.map((s) => `<li>${esc(s)}</li>`).join("")}
+             </ul>
+           </div>`
+        : "";
+
+    const clientInfoRows: Array<[string, string]> = [];
+    if (!isClientAudience) {
+      clientInfoRows.push(["Client", o.contactName]);
+      if (o.clientEmail) clientInfoRows.push(["Email", o.clientEmail]);
+      if (o.clientPhone) clientInfoRows.push(["Téléphone", o.clientPhone]);
+      if (o.podcastName) clientInfoRows.push(["Podcast", o.podcastName]);
+      if (o.company) clientInfoRows.push(["Organisation", o.company]);
+    }
+
+    const clientInfoHtml =
+      clientInfoRows.length > 0
+        ? `<p style="margin: 18px 0 8px 0; font-size: 12px; font-weight: 700; color: #FFBF00; text-transform: uppercase; letter-spacing: 1px;">
+             Coordonnées client
+           </p>
+           <table role="presentation" width="100%" border="0" cellpadding="0" cellspacing="0" style="background-color: #1C1C1F; border: 1px solid #27272A; border-radius: 12px; overflow: hidden; margin: 0 0 14px 0;">
+             ${renderTable(clientInfoRows)}
+           </table>`
+        : "";
+
+    const reasonHtml = o.reason
+      ? `<div style="background-color: #18181B; border: 1px solid #27272A; border-radius: 8px; padding: 12px 14px; margin: 14px 0;">
+           <p style="margin: 0 0 4px 0; font-size: 12px; font-weight: 700; color: #A1A1AA; text-transform: uppercase;">Motif précisé par le client</p>
+           <p style="margin: 0; font-size: 13px; line-height: 1.5; color: #F4F4F5; white-space: pre-line;">${esc(o.reason)}</p>
+         </div>`
+      : "";
+
+    const teamMessageHtml = o.teamMessage
+      ? `<div style="background-color: #18181B; border-left: 3px solid ${esc(o.statusColor)}; border-radius: 8px; padding: 12px 14px; margin: 14px 0;">
+           <p style="margin: 0 0 4px 0; font-size: 12px; font-weight: 700; color: #FFBF00; text-transform: uppercase;">Message de l'équipe Studio</p>
+           <p style="margin: 0; font-size: 13px; line-height: 1.5; color: #F4F4F5; white-space: pre-line;">${esc(o.teamMessage)}</p>
+         </div>`
+      : "";
+
+    const adminNotesHtml =
+      !isClientAudience && o.adminNotes
+        ? `<div style="background-color: #18181B; border: 1px solid #3F3F46; border-radius: 8px; padding: 12px 14px; margin: 14px 0;">
+             <p style="margin: 0 0 4px 0; font-size: 12px; font-weight: 700; color: #A1A1AA; text-transform: uppercase;">Notes internes studio</p>
+             <p style="margin: 0; font-size: 13px; line-height: 1.5; color: #D4D4D8; white-space: pre-line;">${esc(o.adminNotes)}</p>
+           </div>`
+        : "";
+
+    const title =
+      o.modifiedBy === "CLIENT"
+        ? `Créneau modifié — ${o.reference}`
+        : `Réservation mise à jour — ${o.reference}`;
+
+    const contentHtml = `
+      <p style="margin: 0 0 12px 0; font-size: 15px; line-height: 1.65; color: #D4D4D8;">
+        ${esc(greeting)}
+      </p>
+      <p style="margin: 0 0 16px 0; font-size: 14px; line-height: 1.6; color: #D4D4D8;">
+        ${esc(intro)}
+      </p>
+      <div style="text-align: center; margin: 12px 0 18px 0;">
+        <span style="display: inline-block; padding: 7px 16px; border-radius: 999px; background-color: #1C1C1F; border: 1px solid ${esc(o.statusColor)}; color: ${esc(o.statusColor)}; font-size: 13px; font-weight: 700;">
+          Statut : ${esc(o.statusLabel)}
+        </span>
+      </div>
+      ${changesHtml}
+      ${reasonHtml}
+      ${teamMessageHtml}
+      <table role="presentation" width="100%" border="0" cellpadding="0" cellspacing="0" style="background-color: #1C1C1F; border: 1px solid #27272A; border-radius: 12px; overflow: hidden; margin: 12px 0;">
+        ${renderTable(rows)}
+      </table>
+      ${sessionsHtml}
+      ${clientInfoHtml}
+      ${adminNotesHtml}
+      ${
+        isClientAudience
+          ? `<p style="margin: 16px 0 0 0; font-size: 12px; line-height: 1.6; color: #A1A1AA;">
+               Rappel : toute modification en ligne reste possible jusqu'à 24h avant le début de la séance. À moins de 24h, contactez directement l'équipe studio.
+             </p>`
+          : ""
+      }
+    `;
+
+    const paragraphs = [
+      greeting,
+      intro,
+      ...(o.changes.length > 0 ? ["", "Ce qui a changé :", ...o.changes.map((c) => `- ${c}`)] : []),
+      ...(o.reason ? ["", `Motif client : ${o.reason}`] : []),
+      ...(o.teamMessage ? ["", `Message de l'équipe : ${o.teamMessage}`] : []),
+      "",
+      ...rows.map(([k, v]) => `${k} : ${v}`),
+      ...(o.scheduledSessionsSummary && o.scheduledSessionsSummary.length > 0
+        ? ["", "Séances de tournage planifiées :", ...o.scheduledSessionsSummary.map((s) => `- ${s}`)]
+        : []),
+      ...(clientInfoRows.length > 0
+        ? ["", "Coordonnées client :", ...clientInfoRows.map(([k, v]) => `${k} : ${v}`)]
+        : []),
+      ...(!isClientAudience && o.adminNotes ? ["", `Notes internes : ${o.adminNotes}`] : []),
+    ];
+
+    const badge =
+      o.audience === "CLIENT"
+        ? "MISE À JOUR STUDIO"
+        : o.audience === "ASSIGNEE"
+          ? "SESSION ASSIGNÉE"
+          : "ÉQUIPE STUDIO";
+
+    const subjectPrefix = isClientAudience ? "Studio Bamako Podcast" : "[Studio]";
+    const subject =
+      o.modifiedBy === "CLIENT"
+        ? `${subjectPrefix} — Modification de créneau (${o.reference})`
+        : `${subjectPrefix} — Réservation ${o.statusLabel} (${o.reference})`;
+
+    const htmlContent = emailShell({
+      preheader: `${title} — ${o.changes[0] || o.statusLabel}`,
+      badge,
+      title,
+      contentHtml,
+      cta: { label: ctaLabel, url: actionUrl },
+      footerNote: isClientAudience
+        ? "Notification automatique envoyée à chaque modification de votre réservation Bamako Podcast Studio."
+        : "Notification interne automatique envoyée à toutes les parties concernées — Bamako Podcast Studio.",
+    });
+
+    return {
+      to,
+      subject,
+      html: htmlContent,
+      text: text(title, paragraphs, actionUrl),
+    };
+  },
 };

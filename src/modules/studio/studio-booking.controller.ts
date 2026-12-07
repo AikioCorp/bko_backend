@@ -5,6 +5,27 @@ import { sendSuccess, sendError } from "../../utils/response.js";
 import { AuthenticatedRequest } from "../../middlewares/auth.middleware.js";
 import { StudioBookingNeed, StudioBookingStatus } from "@prisma/client";
 
+const scheduledSessionSchema = z.object({
+  index: z.coerce.number().int().positive().optional(),
+  date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Format de date invalide (YYYY-MM-DD)"),
+  timeSlot: z.string().min(1, "Créneau horaire requis"),
+  durationHours: z.coerce.number().positive().max(24).optional(),
+  studioLocation: z.string().optional(),
+  room: z.string().optional(),
+  label: z.string().optional(),
+  notes: z.string().optional(),
+});
+
+function normalizeIncomingSessions(
+  sessions?: Array<z.infer<typeof scheduledSessionSchema>> | null
+) {
+  if (!sessions) return sessions;
+  return sessions.map(({ room, studioLocation, ...rest }) => ({
+    ...rest,
+    studioLocation: studioLocation ?? room,
+  }));
+}
+
 const createBookingSchema = z.object({
   needType: z.nativeEnum(StudioBookingNeed),
   offerId: z.string().optional(),
@@ -16,14 +37,16 @@ const createBookingSchema = z.object({
   countryCode: z.string().default("+223"),
   preferredDate: z.string().optional(),
   timeSlot: z.string().optional(),
-  durationHours: z.number().optional(),
-  participantsCount: z.number().optional(),
+  durationHours: z.coerce.number().positive().max(24).optional(),
+  scheduledSessions: z.array(scheduledSessionSchema).max(20).optional(),
+  participantsCount: z.coerce.number().int().positive().max(100).optional(),
   studioLocation: z.string().optional(),
+  room: z.string().optional(),
   shootingNeeds: z.string().optional(),
   mediaFilesUrl: z.string().optional(),
   targetDeadline: z.string().optional(),
   expectedResult: z.string().optional(),
-  snippetsCount: z.number().optional(),
+  snippetsCount: z.coerce.number().int().nonnegative().max(100).optional(),
   aspectRatios: z.array(z.string()).optional(),
   subtitlesNeeded: z.boolean().optional(),
   coachingGoal: z.string().optional(),
@@ -32,23 +55,85 @@ const createBookingSchema = z.object({
   estimatedPrice: z.string().optional(),
 });
 
-const updateStatusSchema = z.object({
+const rescheduleBookingSchema = z.object({
+  preferredDate: z.string().optional(),
+  timeSlot: z.string().optional(),
+  durationHours: z.coerce.number().positive().max(24).optional(),
+  studioLocation: z.string().optional(),
+  room: z.string().optional(),
+  sessionIndex: z.coerce.number().int().min(0).optional(),
+  scheduledSessions: z.array(scheduledSessionSchema).max(20).optional(),
+  reason: z.string().max(1000).optional(),
+});
+
+const adminUpdateBookingSchema = z.object({
   status: z.nativeEnum(StudioBookingStatus).optional(),
-  adminNotes: z.string().optional(),
+  adminNotes: z.string().nullable().optional(),
+  clientReply: z.string().nullable().optional(),
+  reply: z.string().nullable().optional(),
+  assignedToId: z.string().nullable().optional(),
+  assignedToName: z.string().nullable().optional(),
+  preferredDate: z.string().nullable().optional(),
+  timeSlot: z.string().nullable().optional(),
+  durationHours: z.coerce.number().positive().max(24).nullable().optional(),
+  scheduledSessions: z.array(scheduledSessionSchema).max(20).nullable().optional(),
+  studioLocation: z.string().nullable().optional(),
+  room: z.string().nullable().optional(),
+  estimatedPrice: z.string().nullable().optional(),
+  notifyClient: z.boolean().optional(),
 });
 
 export class StudioBookingController {
+  static async getSpaces(_req: Request, res: Response) {
+    try {
+      return sendSuccess(res, StudioBookingService.getSpaces());
+    } catch (error: any) {
+      return sendError(res, error.message || "Impossible de récupérer les espaces du studio");
+    }
+  }
+
   static async getAvailability(req: Request, res: Response) {
     try {
       const date = typeof req.query.date === "string" ? req.query.date : "";
-      const studioLocation =
-        typeof req.query.studioLocation === "string" ? req.query.studioLocation : undefined;
+      const room =
+        typeof req.query.room === "string"
+          ? req.query.room
+          : typeof req.query.studioLocation === "string"
+            ? req.query.studioLocation
+            : undefined;
+      const rawDuration = req.query.duration ?? req.query.durationHours;
+      const durationHours =
+        typeof rawDuration === "string" && rawDuration.trim() !== ""
+          ? Number(rawDuration)
+          : undefined;
+      const rawInterval = req.query.interval;
+      const intervalMinutes =
+        typeof rawInterval === "string" && rawInterval.trim() !== ""
+          ? Number(rawInterval)
+          : undefined;
+      const needType =
+        typeof req.query.type === "string"
+          ? req.query.type
+          : typeof req.query.needType === "string"
+            ? req.query.needType
+            : undefined;
+
       if (!date) {
         return sendError(res, "Paramètre date requis (YYYY-MM-DD)", "MISSING_PARAM", 400);
       }
-      const data = await StudioBookingService.getBookedSlots(date, studioLocation);
+
+      const data = await StudioBookingService.getAvailability({
+        date,
+        room,
+        durationHours: Number.isFinite(durationHours) ? durationHours : undefined,
+        intervalMinutes: Number.isFinite(intervalMinutes) ? intervalMinutes : undefined,
+        needType,
+      });
       return sendSuccess(res, data);
     } catch (error: any) {
+      if (error?.statusCode === 400) {
+        return sendError(res, error.message, error?.code || "VALIDATION_ERROR", 400);
+      }
       return sendError(res, error.message || "Erreur lors de la vérification des disponibilités");
     }
   }
@@ -56,17 +141,31 @@ export class StudioBookingController {
   static async submitBooking(req: Request, res: Response) {
     try {
       const parsed = createBookingSchema.parse(req.body);
+      const { room, scheduledSessions, ...rest } = parsed;
       const userId = (req as AuthenticatedRequest).user?.id;
-      const booking = await StudioBookingService.createBooking(parsed, userId);
+      const booking = await StudioBookingService.createBooking(
+        {
+          ...rest,
+          studioLocation: rest.studioLocation ?? room,
+          scheduledSessions: normalizeIncomingSessions(scheduledSessions) ?? undefined,
+        },
+        userId
+      );
       return sendSuccess(res, booking, "Demande Studio enregistrée avec succès", 201);
     } catch (error: any) {
       if (error instanceof z.ZodError) {
-        return sendError(res, "Données de formulaire invalides", "VALIDATION_ERROR", 400, error.flatten().fieldErrors);
+        return sendError(
+          res,
+          "Données de formulaire invalides",
+          "VALIDATION_ERROR",
+          400,
+          error.flatten().fieldErrors
+        );
       }
       if (error?.code === "SLOT_UNAVAILABLE" || error?.statusCode === 409) {
         return sendError(res, error.message, "SLOT_UNAVAILABLE", 409);
       }
-      if (error?.code === "INVALID_BOOKING_DAY" || error?.statusCode === 400) {
+      if (error?.code === "ROOM_UNAVAILABLE" || error?.statusCode === 400) {
         return sendError(res, error.message, error?.code || "VALIDATION_ERROR", 400);
       }
       return sendError(res, error.message || "Erreur lors de l'enregistrement de votre demande Studio");
@@ -80,6 +179,49 @@ export class StudioBookingController {
       return sendSuccess(res, bookings);
     } catch (error: any) {
       return sendError(res, error.message || "Impossible de récupérer vos réservations");
+    }
+  }
+
+  static async rescheduleMyBooking(req: AuthenticatedRequest, res: Response) {
+    try {
+      if (!req.user) return sendError(res, "Authentification requise", "UNAUTHORIZED", 401);
+      const parsed = rescheduleBookingSchema.parse(req.body);
+      const { room, scheduledSessions, ...rest } = parsed;
+      const updated = await StudioBookingService.rescheduleMyBooking(req.params.id, req.user.id, {
+        ...rest,
+        studioLocation: rest.studioLocation ?? room,
+        scheduledSessions: normalizeIncomingSessions(scheduledSessions) ?? undefined,
+      });
+      return sendSuccess(
+        res,
+        updated,
+        "Demande de modification enregistrée. En attente de confirmation par l'équipe studio."
+      );
+    } catch (error: any) {
+      if (error instanceof z.ZodError) {
+        return sendError(
+          res,
+          "Données de modification invalides",
+          "VALIDATION_ERROR",
+          400,
+          error.flatten().fieldErrors
+        );
+      }
+      if (error?.code === "SLOT_UNAVAILABLE" || error?.statusCode === 409) {
+        return sendError(res, error.message, "SLOT_UNAVAILABLE", 409);
+      }
+      if (error?.statusCode === 400 || error?.statusCode === 403 || error?.statusCode === 404) {
+        return sendError(
+          res,
+          error.message,
+          error?.code || "RESCHEDULE_ERROR",
+          error.statusCode
+        );
+      }
+      return sendError(
+        res,
+        error.message || "Impossible de modifier le créneau de cette réservation"
+      );
     }
   }
 
@@ -169,10 +311,14 @@ export class StudioBookingController {
 
   static async adminListBookings(req: Request, res: Response) {
     try {
-      const { status, needType, search, page, limit } = req.query;
+      const { status, needType, room, studioLocation, assignedToId, date, preferredDate, search, page, limit } =
+        req.query;
       const result = await StudioBookingService.adminListBookings({
         status: status as StudioBookingStatus,
         needType: needType as StudioBookingNeed,
+        studioLocation: (room || studioLocation) as string | undefined,
+        assignedToId: assignedToId as string | undefined,
+        preferredDate: (date || preferredDate) as string | undefined,
         search: search as string,
         page: page ? parseInt(page as string, 10) : 1,
         limit: limit ? parseInt(limit as string, 10) : 20,
@@ -183,15 +329,47 @@ export class StudioBookingController {
     }
   }
 
+  static async adminListTeamMembers(_req: Request, res: Response) {
+    try {
+      const members = await StudioBookingService.adminListTeamMembers();
+      return sendSuccess(res, members);
+    } catch (error: any) {
+      return sendError(res, error.message || "Erreur lors de la récupération de l'équipe Studio");
+    }
+  }
+
   static async adminUpdateBooking(req: Request, res: Response) {
     try {
       const { id } = req.params;
-      const parsed = updateStatusSchema.parse(req.body);
-      const updated = await StudioBookingService.adminUpdateBookingStatus(id, parsed);
+      const parsed = adminUpdateBookingSchema.parse(req.body);
+      const { reply, room, scheduledSessions, ...rest } = parsed;
+      const actor = (req as AuthenticatedRequest).user;
+      const updated = await StudioBookingService.adminUpdateBookingStatus(id, {
+        ...rest,
+        clientReply: rest.clientReply !== undefined ? rest.clientReply : reply,
+        studioLocation: rest.studioLocation !== undefined ? rest.studioLocation : room,
+        scheduledSessions:
+          scheduledSessions !== undefined
+            ? normalizeIncomingSessions(scheduledSessions)
+            : undefined,
+        actorLabel: actor?.email || null,
+      });
       return sendSuccess(res, updated, "Demande mise à jour avec succès");
     } catch (error: any) {
       if (error instanceof z.ZodError) {
-        return sendError(res, "Données invalides", "VALIDATION_ERROR", 400, error.flatten().fieldErrors);
+        return sendError(
+          res,
+          "Données invalides",
+          "VALIDATION_ERROR",
+          400,
+          error.flatten().fieldErrors
+        );
+      }
+      if (error?.code === "SLOT_UNAVAILABLE" || error?.statusCode === 409) {
+        return sendError(res, error.message, "SLOT_UNAVAILABLE", 409);
+      }
+      if (error?.statusCode === 404 || error?.statusCode === 400) {
+        return sendError(res, error.message, error?.code || "VALIDATION_ERROR", error.statusCode);
       }
       return sendError(res, error.message || "Erreur lors de la mise à jour de la demande Studio");
     }

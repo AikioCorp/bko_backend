@@ -1,16 +1,33 @@
 import { Request, Response } from "express";
+import { OfferType } from "@prisma/client";
 import { prisma } from "../../config/prisma.js";
+
+function serializeOffer<T extends { type: OfferType }>(offer: T) {
+  return {
+    ...offer,
+    isPack: offer.type === OfferType.PACK,
+  };
+}
 
 export class StudioOfferController {
   // --- PUBLIC METHODS ---
-  // Récupérer toutes les offres actives pour le site public
+  // Récupérer toutes les offres actives pour le site public (filtrable par ?type=PACK|PACKAGE|SERVICE)
   static async getActiveOffers(req: Request, res: Response) {
     try {
+      const rawType = typeof req.query.type === "string" ? req.query.type.trim().toUpperCase() : undefined;
+      const validType =
+        rawType && Object.values(OfferType).includes(rawType as OfferType)
+          ? (rawType as OfferType)
+          : undefined;
+
       const offers = await prisma.studioOffer.findMany({
-        where: { isActive: true },
+        where: {
+          isActive: true,
+          ...(validType ? { type: validType } : {}),
+        },
         orderBy: { order: "asc" },
       });
-      res.json({ success: true, data: offers });
+      res.json({ success: true, data: offers.map(serializeOffer) });
     } catch (e: any) {
       res.status(500).json({ success: false, message: e.message });
     }
@@ -23,7 +40,7 @@ export class StudioOfferController {
       const offers = await prisma.studioOffer.findMany({
         orderBy: { order: "asc" },
       });
-      res.json({ success: true, data: offers });
+      res.json({ success: true, data: offers.map(serializeOffer) });
     } catch (e: any) {
       res.status(500).json({ success: false, message: e.message });
     }
@@ -32,13 +49,30 @@ export class StudioOfferController {
   // Créer une nouvelle offre
   static async createOffer(req: Request, res: Response) {
     try {
-      const { type, name, price, unit, description, features, isPopular, iconName, isActive, order } = req.body;
+      const {
+        type,
+        name,
+        price,
+        originalPrice,
+        unit,
+        badge,
+        studioOnly,
+        description,
+        features,
+        isPopular,
+        iconName,
+        isActive,
+        order,
+      } = req.body;
       const newOffer = await prisma.studioOffer.create({
         data: {
           type,
           name,
           price,
-          unit,
+          originalPrice: originalPrice ?? null,
+          unit: unit ?? null,
+          badge: badge ?? null,
+          studioOnly: Boolean(studioOnly),
           description,
           features: Array.isArray(features) ? features : [],
           isPopular: isPopular || false,
@@ -47,7 +81,7 @@ export class StudioOfferController {
           order: order !== undefined ? Number(order) : 0,
         },
       });
-      res.status(201).json({ success: true, data: newOffer });
+      res.status(201).json({ success: true, data: serializeOffer(newOffer) });
     } catch (e: any) {
       res.status(500).json({ success: false, message: e.message });
     }
@@ -57,14 +91,31 @@ export class StudioOfferController {
   static async updateOffer(req: Request, res: Response) {
     try {
       const { id } = req.params;
-      const { type, name, price, unit, description, features, isPopular, iconName, isActive, order } = req.body;
+      const {
+        type,
+        name,
+        price,
+        originalPrice,
+        unit,
+        badge,
+        studioOnly,
+        description,
+        features,
+        isPopular,
+        iconName,
+        isActive,
+        order,
+      } = req.body;
       const updatedOffer = await prisma.studioOffer.update({
         where: { id },
         data: {
           ...(type !== undefined ? { type } : {}),
           ...(name !== undefined ? { name } : {}),
           ...(price !== undefined ? { price } : {}),
-          ...(unit !== undefined ? { unit } : {}),
+          ...(originalPrice !== undefined ? { originalPrice: originalPrice || null } : {}),
+          ...(unit !== undefined ? { unit: unit || null } : {}),
+          ...(badge !== undefined ? { badge: badge || null } : {}),
+          ...(studioOnly !== undefined ? { studioOnly: Boolean(studioOnly) } : {}),
           ...(description !== undefined ? { description } : {}),
           ...(features !== undefined ? { features: Array.isArray(features) ? features : [] } : {}),
           ...(isPopular !== undefined ? { isPopular: Boolean(isPopular) } : {}),
@@ -73,7 +124,7 @@ export class StudioOfferController {
           ...(order !== undefined ? { order: Number(order) } : {}),
         },
       });
-      res.json({ success: true, data: updatedOffer });
+      res.json({ success: true, data: serializeOffer(updatedOffer) });
     } catch (e: any) {
       res.status(500).json({ success: false, message: e.message });
     }

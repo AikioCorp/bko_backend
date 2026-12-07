@@ -347,10 +347,11 @@ model User {
   CommentReaction CommentReaction[]
 
   // Monétisation & Abonnements
-  subscriptions       UserSubscription[]
-  paymentTransactions PaymentTransaction[]
-  studioBookings      StudioBooking[]
-  showSuggestions     ShowSuggestion[]
+  subscriptions          UserSubscription[]
+  paymentTransactions    PaymentTransaction[]
+  studioBookings         StudioBooking[]    @relation("StudioBookingRequester")
+  assignedStudioBookings StudioBooking[]    @relation("StudioBookingAssignee")
+  showSuggestions        ShowSuggestion[]
   creatorTips         CreatorTip[]
   giftPassesBought    GiftPass[]       @relation("GiftBuyer")
   giftPassesRedeemed  GiftPass[]       @relation("GiftRedeemer")
@@ -1556,23 +1557,27 @@ model Notification {
 enum OfferType {
   PACKAGE
   SERVICE
+  PACK
 }
 
 model StudioOffer {
-  id          String    @id @default(cuid())
-  type        OfferType
-  name        String
-  price       String
-  unit        String?
-  description String    @db.Text
-  features    String[]
-  isPopular   Boolean   @default(false)
-  iconName    String?
-  isActive    Boolean   @default(true)
-  order       Int       @default(0)
-  createdAt   DateTime        @default(now())
-  updatedAt   DateTime        @updatedAt
-  bookings    StudioBooking[]
+  id            String          @id @default(cuid())
+  type          OfferType
+  name          String
+  price         String
+  originalPrice String?
+  unit          String?
+  badge         String?
+  studioOnly    Boolean         @default(false)
+  description   String          @db.Text
+  features      String[]
+  isPopular     Boolean         @default(false)
+  iconName      String?
+  isActive      Boolean         @default(true)
+  order         Int             @default(0)
+  createdAt     DateTime        @default(now())
+  updatedAt     DateTime        @updatedAt
+  bookings      StudioBooking[]
 }
 
 // --- NOUVEAUX MODÈLES: LIKES, COMMENTAIRES & NOTES ---
@@ -1705,6 +1710,7 @@ model AdvertiserInquiry {
 enum StudioBookingNeed {
   AUDIO_PODCAST
   VIDEO_PODCAST
+  STUDIO_VISIT
   EDITING
   SNIPPETS
   COACHING
@@ -1715,6 +1721,7 @@ enum StudioBookingStatus {
   PENDING
   REVIEWING
   CONFIRMED
+  RESCHEDULED
   CANCELLED
   COMPLETED
 }
@@ -1723,7 +1730,7 @@ model StudioBooking {
   id              String              @id @default(cuid())
   reference       String              @unique
   userId          String?
-  user            User?               @relation(fields: [userId], references: [id], onDelete: SetNull)
+  user            User?               @relation("StudioBookingRequester", fields: [userId], references: [id], onDelete: SetNull)
   needType        StudioBookingNeed
   offerId         String?
   offer           StudioOffer?        @relation(fields: [offerId], references: [id], onDelete: SetNull)
@@ -1736,10 +1743,11 @@ model StudioBooking {
 
   // Préférences & Besoins modulaires
   preferredDate     String?           // Date préférée (YYYY-MM-DD)
-  timeSlot          String?           // Créneau horaire souhaité (Matin, Après-midi, Soir, etc.)
-  durationHours     Float?            // Durée estimée en heures
+  timeSlot          String?           // Créneau horaire souhaité (ex: 09:00, 09:00-11:00, MATIN, etc.)
+  durationHours     Float?            // Durée estimée en heures (0.5 pour visite 30 min, 1, 2, ...)
+  scheduledSessions Json?             // Séances/dates choisies pour un Pack (tableau d'objets { date, timeSlot, durationHours?, studioLocation?, label?, notes? })
   participantsCount Int?              // Nombre d'invités / participants
-  studioLocation    String?           // Studio Principal, Annexe, Conférence, VIP, Extérieur, etc.
+  studioLocation    String?           // STUDIO_PRINCIPAL, SALLE_CONFERENCE, SALLE_VIP, EXTERIEUR
   shootingNeeds     String?           // Besoins tournage (multi-cam, prompteur, éclairage...)
   mediaFilesUrl     String?           // Liens fichiers bruts (Drive / WeTransfer / Dropbox)
   targetDeadline    String?           // Échéance souhaitée
@@ -1754,6 +1762,11 @@ model StudioBooking {
   currency          String            @default("XOF")
   status            StudioBookingStatus @default(PENDING)
   adminNotes        String?           @db.Text
+  clientReply       String?           @db.Text
+  clientRepliedAt   DateTime?
+  assignedToId      String?
+  assignedTo        User?             @relation("StudioBookingAssignee", fields: [assignedToId], references: [id], onDelete: SetNull)
+  assignedToName    String?
 
   // Acompte & Livrables post-session
   depositAmount     Int?
@@ -1770,6 +1783,8 @@ model StudioBooking {
 
   @@index([status, createdAt])
   @@index([userId])
+  @@index([preferredDate, studioLocation, status])
+  @@index([assignedToId])
 }
 
 // ======================================================
