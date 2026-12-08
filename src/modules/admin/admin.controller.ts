@@ -6,6 +6,7 @@ import { AdminOrganizationService } from "./admin-organization.service.js";
 import { sendSuccess, sendError } from "../../utils/response.js";
 import { AuthenticatedRequest } from "../../middlewares/auth.middleware.js";
 import { prisma } from "../../config/prisma.js";
+import { LanguageValidationError } from "../../utils/language.js";
 
 export class AdminController {
   static async getDashboard(req: AuthenticatedRequest, res: Response) {
@@ -19,10 +20,10 @@ export class AdminController {
 
   static async getCatalog(req: AuthenticatedRequest, res: Response) {
     try {
-      const { countryId, languageCode, categoryId, status, ownershipStatus, creationSource, search, page, limit } = req.query;
+      const { countryId, languageCode, language, lang, categoryId, status, ownershipStatus, creationSource, search, page, limit } = req.query;
       const data = await AdminCatalogService.getCatalog({
         countryId: countryId as string,
-        languageCode: languageCode as string,
+        languageCode: (languageCode || language || lang) as string,
         categoryId: categoryId as string,
         status: status as any,
         ownershipStatus: ownershipStatus as any,
@@ -55,8 +56,9 @@ export class AdminController {
       const status = (req.query.status as string) || "";
       const sortBy = (req.query.sortBy as string) || "newest";
       const podcastId = (req.query.podcastId as string) || "";
+      const languageCode = ((req.query.languageCode || req.query.language || req.query.lang) as string) || "";
       const skip = (page - 1) * limit;
-      const result = await AdminCatalogService.listAllEpisodes(skip, limit, search, status, sortBy, podcastId);
+      const result = await AdminCatalogService.listAllEpisodes(skip, limit, search, status, sortBy, podcastId, languageCode);
       return sendSuccess(res, result);
     } catch (e: any) {
       return sendError(res, e.message, "INTERNAL_ERROR", 500);
@@ -98,6 +100,7 @@ export class AdminController {
       const episode = await AdminCatalogService.updateAdminEpisode(req.user.id, req.params.id, req.body);
       return sendSuccess(res, episode);
     } catch (error: any) {
+      if (error instanceof LanguageValidationError) return sendError(res, error.message, error.code, error.status);
       return sendError(res, error.message);
     }
   }
@@ -108,6 +111,7 @@ export class AdminController {
       const podcast = await AdminCatalogService.createAdminPodcast(req.user.id, req.body);
       return sendSuccess(res, podcast, null, 201);
     } catch (error: any) {
+      if (error instanceof LanguageValidationError) return sendError(res, error.message, error.code, error.status);
       return sendError(res, error.message);
     }
   }
@@ -118,6 +122,7 @@ export class AdminController {
       const podcast = await AdminCatalogService.updateAdminPodcast(req.user.id, req.params.id, req.body);
       return sendSuccess(res, podcast);
     } catch (error: any) {
+      if (error instanceof LanguageValidationError) return sendError(res, error.message, error.code, error.status);
       return sendError(res, error.message);
     }
   }

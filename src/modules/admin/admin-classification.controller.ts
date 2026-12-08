@@ -6,7 +6,7 @@ const sendSuccess = (res: Response, data: any) => res.status(200).json({ success
 const sendError = (res: Response, message: string, code = 400) => res.status(code).json({ success: false, error: message });
 
 export class AdminClassificationController {
-  
+
   // --- Categories ---
   static async listCategories(req: Request, res: Response) {
     try {
@@ -14,9 +14,9 @@ export class AdminClassificationController {
         orderBy: { name: "asc" },
         include: {
           _count: {
-            select: { podcasts: true }
-          }
-        }
+            select: { podcasts: true },
+          },
+        },
       });
       return sendSuccess(res, categories);
     } catch (e: any) {
@@ -38,8 +38,8 @@ export class AdminClassificationController {
           slug,
           description,
           icon,
-          isActive: isActive !== undefined ? isActive : true
-        }
+          isActive: isActive !== undefined ? isActive : true,
+        },
       });
       return sendSuccess(res, category);
     } catch (e: any) {
@@ -59,8 +59,8 @@ export class AdminClassificationController {
           slug,
           description,
           icon,
-          isActive
-        }
+          isActive,
+        },
       });
       return sendSuccess(res, category);
     } catch (e: any) {
@@ -68,13 +68,12 @@ export class AdminClassificationController {
     }
   }
 
-
   static async deleteCategory(req: Request, res: Response) {
     try {
       const { id } = req.params;
       const count = await prisma.podcastCategory.count({ where: { categoryId: id } });
       if (count > 0) return sendError(res, "Impossible de supprimer une catégorie associée à des podcasts.");
-      
+
       await prisma.category.delete({ where: { id } });
       return sendSuccess(res, { deleted: true });
     } catch (e: any) {
@@ -89,9 +88,14 @@ export class AdminClassificationController {
         orderBy: { name: "asc" },
         include: {
           _count: {
-            select: { primaryPodcasts: true, secondaryPodcasts: true }
-          }
-        }
+            select: {
+              primaryPodcasts: true,
+              secondaryPodcasts: true,
+              episodes: true,
+              secondaryEpisodes: true,
+            },
+          },
+        },
       });
       return sendSuccess(res, languages);
     } catch (e: any) {
@@ -112,8 +116,8 @@ export class AdminClassificationController {
           code,
           name,
           nativeName,
-          isActive: isActive !== undefined ? isActive : true
-        }
+          isActive: isActive !== undefined ? isActive : true,
+        },
       });
       return sendSuccess(res, language);
     } catch (e: any) {
@@ -131,8 +135,8 @@ export class AdminClassificationController {
         data: {
           name,
           nativeName,
-          isActive
-        }
+          isActive,
+        },
       });
       return sendSuccess(res, language);
     } catch (e: any) {
@@ -143,10 +147,16 @@ export class AdminClassificationController {
   static async deleteLanguage(req: Request, res: Response) {
     try {
       const { code } = req.params;
-      const primaryCount = await prisma.podcast.count({ where: { primaryLanguageCode: code } });
-      const secondaryCount = await prisma.podcastLanguage.count({ where: { languageCode: code } });
-      if (primaryCount > 0 || secondaryCount > 0) return sendError(res, "Impossible de supprimer une langue associée à des podcasts.");
-      
+      const [primaryCount, secondaryCount, episodeCount, secondaryEpisodeCount] = await Promise.all([
+        prisma.podcast.count({ where: { primaryLanguageCode: code } }),
+        prisma.podcastLanguage.count({ where: { languageCode: code } }),
+        prisma.episode.count({ where: { languageCode: code } }),
+        prisma.episodeLanguage.count({ where: { languageCode: code } }),
+      ]);
+      if (primaryCount > 0 || secondaryCount > 0 || episodeCount > 0 || secondaryEpisodeCount > 0) {
+        return sendError(res, "Impossible de supprimer une langue associée à des podcasts ou épisodes.");
+      }
+
       await prisma.language.delete({ where: { code } });
       return sendSuccess(res, { deleted: true });
     } catch (e: any) {

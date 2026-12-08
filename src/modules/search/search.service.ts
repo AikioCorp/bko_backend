@@ -1,4 +1,5 @@
 import { prisma } from "../../config/prisma.js";
+import { formatEpisodeLanguages, formatPodcastLanguages } from "../../utils/language.js";
 
 function normalizeString(str: string): string {
   return str
@@ -46,6 +47,7 @@ export class SearchService {
         include: {
           country: true,
           primaryLanguage: true,
+          secondaryLanguages: { include: { language: true } },
           categories: { include: { category: true } },
           _count: { select: { episodes: true, followers: true } },
         },
@@ -63,7 +65,9 @@ export class SearchService {
           ],
         },
         include: {
-          podcast: { include: { country: true, primaryLanguage: true } },
+          podcast: { include: { country: true, primaryLanguage: true, secondaryLanguages: { include: { language: true } } } },
+          language: true,
+          secondaryLanguages: { include: { language: true } },
           mediaSources: true,
         },
         take: safeLimit,
@@ -164,8 +168,8 @@ export class SearchService {
     }));
 
     return {
-      podcasts,
-      episodes,
+      podcasts: podcasts.map((p) => formatPodcastLanguages(p)),
+      episodes: episodes.map((e) => formatEpisodeLanguages(e)),
       people,
       topics,
       organizations,

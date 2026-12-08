@@ -2,6 +2,7 @@ import { Response } from "express";
 import { AdminEpisodeService, AdminEpisodeError } from "./admin-episode.service.js";
 import { sendSuccess, sendError } from "../../utils/response.js";
 import { AuthenticatedRequest } from "../../middlewares/auth.middleware.js";
+import { LanguageValidationError } from "../../utils/language.js";
 
 export class AdminEpisodeController {
   static async remove(req: AuthenticatedRequest, res: Response) {
@@ -14,7 +15,7 @@ export class AdminEpisodeController {
   }
 
   private static handleError(res: Response, e: any) {
-    if (e instanceof AdminEpisodeError) {
+    if (e instanceof AdminEpisodeError || e instanceof LanguageValidationError) {
       return sendError(res, e.message, e.code, e.status);
     }
     return sendError(res, e.message || "Erreur interne", "INTERNAL_ERROR", 500);

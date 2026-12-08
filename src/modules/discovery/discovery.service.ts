@@ -1,5 +1,6 @@
 import { prisma } from "../../config/prisma.js";
 import { formatEpisodeWithMediaFlags } from "../../utils/episode.js";
+import { formatEpisodeLanguages, formatPodcastLanguages } from "../../utils/language.js";
 
 export class DiscoveryService {
   static async getCategoryShelves(countryId = "all") {
@@ -11,12 +12,12 @@ export class DiscoveryService {
       include: {
         _count: {select: {podcasts: {where: {podcast: published}}}},
         podcasts: {where: {podcast: published},take: 8,orderBy: {podcast: {updatedAt: "desc"}},include: {podcast: {
-          include: {primaryLanguage: true, country: true, categories: {include: {category: true}},
+          include: {primaryLanguage: true, secondaryLanguages: {include: {language: true}}, country: true, categories: {include: {category: true}},
             _count: {select: {episodes: {where: {status: "PUBLISHED"}},followers: true}}}
         }}}
       }
     });
-    return categories.map(category => ({id:category.id,slug:category.slug,name:category.name,count:category._count.podcasts,podcasts:category.podcasts.map(item=>item.podcast)}));
+    return categories.map(category => ({id:category.id,slug:category.slug,name:category.name,count:category._count.podcasts,podcasts:category.podcasts.map(item=>formatPodcastLanguages(item.podcast))}));
   }
 
   static async getExploreData() {
@@ -26,7 +27,7 @@ export class DiscoveryService {
         include: { _count: { select: { podcasts: true } } },
       }),
       prisma.language.findMany({
-        include: { _count: { select: { primaryPodcasts: true } } },
+        include: { _count: { select: { primaryPodcasts: true, secondaryPodcasts: true, episodes: true, secondaryEpisodes: true } } },
       }),
       prisma.category.findMany({
         include: { _count: { select: { podcasts: true } } },
@@ -75,6 +76,7 @@ export class DiscoveryService {
       include: {
         country: true,
         primaryLanguage: true,
+        secondaryLanguages: { include: { language: true } },
         categories: { include: { category: true } },
         episodes: {
           where: { status: "PUBLISHED" },
@@ -117,7 +119,7 @@ export class DiscoveryService {
 
         // Tri par score dǸcroissant
     scoredPodcasts.sort((a, b) => b.trendingScore - a.trendingScore);
-    const sortedPodcasts = scoredPodcasts.map((sp) => sp.podcast);
+    const sortedPodcasts = scoredPodcasts.map((sp) => formatPodcastLanguages(sp.podcast));
 
     this.trendingCache = {
       data: sortedPodcasts,
@@ -150,13 +152,16 @@ export class DiscoveryService {
               include: {
                 country: true,
                 primaryLanguage: true,
+                secondaryLanguages: { include: { language: true } },
                 categories: { include: { category: true } },
                 _count: { select: { episodes: {where: {status: "PUBLISHED"}}, followers: true } },
               },
             },
             episode: {
               include: {
-                podcast: { include: { country: true, primaryLanguage: true } },
+                podcast: { include: { country: true, primaryLanguage: true, secondaryLanguages: { include: { language: true } } } },
+                language: true,
+                secondaryLanguages: { include: { language: true } },
                 mediaSources: true,
               },
             },
@@ -176,7 +181,8 @@ export class DiscoveryService {
         items: s.items
           .map((item) => ({
             ...item,
-            episode: item.episode ? formatEpisodeWithMediaFlags(item.episode) : null,
+            podcast: item.podcast ? formatPodcastLanguages(item.podcast) : null,
+            episode: item.episode ? formatEpisodeLanguages(formatEpisodeWithMediaFlags(item.episode)) : null,
           }))
           // Un ǸlǸment Ǹditorial dont le podcast/Ǹpisode n'est plus publiǸ disparaǩt de l'accueil.
           .filter((item) => {

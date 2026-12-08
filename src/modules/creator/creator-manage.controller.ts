@@ -5,6 +5,7 @@ import { PodcastTeamService } from "./podcast-team.service.js";
 import { PlayTrackingService } from "../episodes/play-tracking.service.js";
 import { sendSuccess, sendError } from "../../utils/response.js";
 import { AuthenticatedRequest } from "../../middlewares/auth.middleware.js";
+import { LanguageValidationError } from "../../utils/language.js";
 
 // Erreurs métier → (code HTTP, message). Tout le reste est une 500 générique.
 const KNOWN: Record<string, [number, string]> = {
@@ -32,6 +33,7 @@ const KNOWN: Record<string, [number, string]> = {
 
 function fail(res: Response, error: unknown) {
   if (error instanceof z.ZodError) return sendError(res, "Données invalides", "VALIDATION_ERROR", 400, error.flatten().fieldErrors);
+  if (error instanceof LanguageValidationError) return sendError(res, error.message, error.code, error.status);
   const code = error instanceof Error ? error.message : "";
   const known = KNOWN[code];
   if (known) return sendError(res, known[1], code, known[0]);
@@ -60,14 +62,28 @@ export class CreatorManageController {
   // Épisodes
   static getEpisode = run((req) => CreatorManageService.getEpisode(uid(req), param(req, "episodeId")));
   static updateEpisode = run((req) => {
+    const langEntry = z.union([
+      z.string().max(40),
+      z.object({ code: z.string().max(40).optional(), languageCode: z.string().max(40).optional(), id: z.string().max(40).optional() }).passthrough(),
+    ]);
     const b = z
       .object({
         title: z.string().min(1).max(200).optional(),
+        summary: z.string().max(2000).nullable().optional(),
         description: z.string().min(1).max(10000).optional(),
         cover: z.string().url().max(500).nullable().optional(),
         seasonId: id.nullable().optional(),
+        seasonNumber: z.number().int().min(1).max(1000).nullable().optional(),
         episodeNumber: z.number().int().min(0).max(100000).nullable().optional(),
-        languageCode: z.string().min(2).max(10).optional(),
+        episodeType: z.enum(["FULL", "TRAILER", "BONUS"]).optional(),
+        explicit: z.boolean().optional(),
+        languageCode: z.string().max(40).nullable().optional(),
+        languageId: z.string().max(40).nullable().optional(),
+        language: z.union([langEntry, z.array(langEntry).max(20)]).nullable().optional(),
+        languageCodes: z.array(z.string().max(40)).max(20).optional(),
+        languages: z.array(langEntry).max(20).optional(),
+        secondaryLanguageCodes: z.array(z.string().max(40)).max(20).optional(),
+        secondaryLanguages: z.array(langEntry).max(20).optional(),
         topicIds: z.array(id).max(30).optional(),
         people: z.array(z.object({ personId: id, role: z.string().max(40).optional() })).max(30).optional(),
       })
@@ -82,6 +98,24 @@ export class CreatorManageController {
   // Sources média
   static removeSource = run((req) => CreatorManageService.removeMediaSource(uid(req), param(req, "episodeId"), param(req, "sourceId")));
   static setPrimarySource = run((req) => CreatorManageService.setPrimarySource(uid(req), param(req, "episodeId"), param(req, "sourceId")));
+  static setYoutube = run((req) => {
+    const b = z
+      .object({
+        url: z.string().min(8).max(2000).optional(),
+        youtubeUrl: z.string().min(8).max(2000).optional(),
+        rawUrl: z.string().min(8).max(2000).optional(),
+        durationSeconds: z.number().int().positive().max(86400).optional(),
+      })
+      .refine((d) => Boolean(d.url || d.youtubeUrl || d.rawUrl), {
+        message: "Lien YouTube requis",
+      })
+      .parse(req.body);
+    return CreatorManageService.setYoutube(uid(req), param(req, "episodeId"), {
+      url: (b.url || b.youtubeUrl || b.rawUrl)!,
+      durationSeconds: b.durationSeconds,
+    });
+  });
+  static removeYoutube = run((req) => CreatorManageService.removeYoutube(uid(req), param(req, "episodeId")));
   static previewLink = run((req) => {
     const b = z.object({ url: z.string().min(8).max(2000), mediaType: z.enum(["AUDIO", "VIDEO"]).optional() }).parse(req.body);
     return CreatorManageService.previewLink(b.url, b.mediaType);

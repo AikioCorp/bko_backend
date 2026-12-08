@@ -10,7 +10,7 @@ export class PodcastController {
   static async listPodcasts(req: Request, res: Response) {
     try {
       const countryId = req.query.country as string | undefined;
-      const languageCode = req.query.language as string | undefined;
+      const languageCode = (req.query.language || req.query.lang || req.query.languageCode) as string | undefined;
       const categorySlug = req.query.category as string | undefined;
       const topicSlug = req.query.topic as string | undefined;
       const search = req.query.q as string | undefined;

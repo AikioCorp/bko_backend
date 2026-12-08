@@ -43,6 +43,9 @@ export class EpisodePublishValidationService {
             primaryLanguageCode: true,
           },
         },
+        secondaryLanguages: {
+          select: { languageCode: true },
+        },
         mediaSources: {
           include: { mediaAsset: true },
         },
@@ -83,7 +86,11 @@ export class EpisodePublishValidationService {
     });
 
     // 4. Langue
-    const langOk = Boolean(episode.languageCode || episode.podcast?.primaryLanguageCode);
+    const langOk = Boolean(
+      episode.languageCode ||
+        (episode.secondaryLanguages && episode.secondaryLanguages.length > 0) ||
+        episode.podcast?.primaryLanguageCode
+    );
     issues.push({
       key: "language",
       label: "Langue renseignée",

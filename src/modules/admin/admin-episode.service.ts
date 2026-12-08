@@ -3,6 +3,7 @@ import { StorageFactory } from "../../services/storage/storage.factory.js";
 import { SsrfProtectionService } from "../../services/ssrf-protection.service.js";
 import { AuditService } from "../../services/audit.service.js";
 import { EpisodeType } from "@prisma/client";
+import { formatEpisodeLanguages, resolveLanguageMutation } from "../../utils/language.js";
 
 /**
  * Parcours admin de création / édition d'un épisode.
@@ -172,12 +173,15 @@ export class AdminEpisodeService {
             cover: true,
             status: true,
             primaryLanguageCode: true,
+            primaryLanguage: true,
+            secondaryLanguages: { include: { language: true } },
             categories: { include: { category: true } },
             rssFeed: { select: { id: true, url: true, lastSyncAt: true, syncStatus: true } },
           },
         },
         season: true,
         language: true,
+        secondaryLanguages: { include: { language: true } },
         mediaSources: true,
         transcripts: true,
         chapters: { orderBy: { startTimeMs: "asc" } },
@@ -194,16 +198,25 @@ export class AdminEpisodeService {
             select: { runAt: true },
           })
         : null;
-    return { ...ep, sources, scheduledAt: scheduledJob?.runAt ?? (ep.status === "SCHEDULED" ? ep.publishedAt : null) };
+    return formatEpisodeLanguages({ ...ep, sources, scheduledAt: scheduledJob?.runAt ?? (ep.status === "SCHEDULED" ? ep.publishedAt : null) });
   }
 
-  /** Crée un brouillon rattaché au podcast (langue héritée du podcast). */
+  /** Crée un brouillon rattaché au podcast (langues héritées du podcast par défaut). */
   static async createDraft(adminId: string, podcastIdOrSlug: string, data: any) {
-    const podcast = await prisma.podcast.findFirst({ where: { OR: [{ id: podcastIdOrSlug }, { slug: podcastIdOrSlug }] } });
+    const podcast = await prisma.podcast.findFirst({
+      where: { OR: [{ id: podcastIdOrSlug }, { slug: podcastIdOrSlug }] },
+      include: { secondaryLanguages: true },
+    });
     if (!podcast) throw new AdminEpisodeError("PODCAST_NOT_FOUND", "Podcast introuvable", 404);
 
     const title = String(data.title || "").trim() || "Nouvel épisode";
     const slug = await uniqueSlug(podcast.id, title);
+
+    const langMutation = await resolveLanguageMutation(data, { allowNullPrimary: true });
+    const resolvedPrimaryLang = langMutation ? langMutation.primaryCode : podcast.primaryLanguageCode;
+    const resolvedSecondaryLangs = langMutation
+      ? (langMutation.secondaryCodes ?? [])
+      : podcast.secondaryLanguages.map((l) => l.languageCode).filter((c) => c !== resolvedPrimaryLang);
 
     const episode = await prisma.episode.create({
       data: {
@@ -213,7 +226,10 @@ export class AdminEpisodeService {
         description: data.description || "",
         summary: data.summary || null,
         cover: data.cover || null,
-        languageCode: data.languageCode || podcast.primaryLanguageCode,
+        languageCode: resolvedPrimaryLang,
+        ...(resolvedSecondaryLangs.length > 0
+          ? { secondaryLanguages: { create: resolvedSecondaryLangs.map((languageCode) => ({ languageCode })) } }
+          : {}),
         episodeType: EPISODE_TYPES.includes(data.episodeType) ? data.episodeType : "FULL",
         explicit: Boolean(data.explicit),
         episodeNumber: data.episodeNumber ? Number(data.episodeNumber) : null,
@@ -221,10 +237,14 @@ export class AdminEpisodeService {
         publishedAt: null,
         creationSource: "ADMIN",
       },
+      include: {
+        language: true,
+        secondaryLanguages: { include: { language: true } },
+      },
     });
 
     await AuditService.logAction({ actorId: adminId, action: "EPISODE_DRAFT_CREATED", entityType: "EPISODE", entityId: episode.id }).catch(() => {});
-    return episode;
+    return formatEpisodeLanguages(episode);
   }
 
   /** Modifie les informations (les sources ont leurs propres routes). */
@@ -235,7 +255,11 @@ export class AdminEpisodeService {
     if (data.summary !== undefined) u.summary = data.summary || null;
     if (data.description !== undefined) u.description = data.description || "";
     if (data.cover !== undefined) u.cover = data.cover || null;
-    if (data.languageCode !== undefined) u.languageCode = data.languageCode || null;
+    const langMutation = await resolveLanguageMutation(data, {
+      currentPrimary: ep.languageCode,
+      allowNullPrimary: true,
+    });
+    if (langMutation) u.languageCode = langMutation.primaryCode;
     if (data.episodeNumber !== undefined) u.episodeNumber = data.episodeNumber === "" || data.episodeNumber === null ? null : Number(data.episodeNumber);
     if (data.episodeType !== undefined && EPISODE_TYPES.includes(data.episodeType)) u.episodeType = data.episodeType;
     if (data.explicit !== undefined) u.explicit = Boolean(data.explicit);
@@ -279,7 +303,7 @@ export class AdminEpisodeService {
 
     // Épisode importé par RSS : on marque la modification manuelle si demandé (conservée lors des synchros).
     if (data.keepManualEdits !== undefined) u.isManuallyEdited = Boolean(data.keepManualEdits);
-    else if (ep.creationSource === "RSS_IMPORT" && Object.keys(u).length) u.isManuallyEdited = true;
+    else if (ep.creationSource === "RSS_IMPORT" && (Object.keys(u).length || langMutation)) u.isManuallyEdited = true;
 
     // Changement de statut direct limité au retour en brouillon (la publication passe par /publish).
     if (data.status === "DRAFT" && ep.status !== "DRAFT") {
@@ -290,7 +314,26 @@ export class AdminEpisodeService {
       }).catch(() => {});
     }
 
-    await prisma.episode.update({ where: { id: ep.id }, data: u });
+    await prisma.$transaction(async (tx) => {
+      if (Object.keys(u).length > 0) {
+        await tx.episode.update({ where: { id: ep.id }, data: u });
+      }
+      if (langMutation) {
+        if (langMutation.secondaryCodes !== undefined) {
+          await tx.episodeLanguage.deleteMany({ where: { episodeId: ep.id } });
+          if (langMutation.secondaryCodes.length > 0) {
+            await tx.episodeLanguage.createMany({
+              data: langMutation.secondaryCodes.map((languageCode) => ({ episodeId: ep.id, languageCode })),
+              skipDuplicates: true,
+            });
+          }
+        } else if (langMutation.removePrimaryFromSecondary && langMutation.primaryCode) {
+          await tx.episodeLanguage.deleteMany({
+            where: { episodeId: ep.id, languageCode: langMutation.primaryCode },
+          });
+        }
+      }
+    });
     return this.get(ep.id);
   }
 
@@ -483,15 +526,20 @@ export class AdminEpisodeService {
     }
   }
 
-  static async setYoutube(adminId: string, idOrSlug: string, body: { url: string; durationSeconds?: number }) {
+  static async setYoutube(adminId: string, idOrSlug: string, body: { url?: string; youtubeUrl?: string; rawUrl?: string; durationSeconds?: number }) {
     const ep = await findEpisode(idOrSlug);
-    const preview = await this.previewYoutube(body.url);
+    const rawUrl = String(body?.url || body?.youtubeUrl || body?.rawUrl || "").trim();
+    const preview = await this.previewYoutube(rawUrl);
     if (preview.embeddable === false && preview.title === null && !preview.thumbnail) {
       throw new AdminEpisodeError("YOUTUBE_UNAVAILABLE", preview.reason || "Vidéo indisponible.");
     }
-    await prisma.$transaction([
-      prisma.mediaSource.deleteMany({ where: { episodeId: ep.id, type: "VIDEO", provider: "YOUTUBE" } }),
-      prisma.mediaSource.create({
+    await prisma.$transaction(async (tx) => {
+      await tx.mediaSource.updateMany({
+        where: { episodeId: ep.id, type: "VIDEO", isPrimaryVideo: true },
+        data: { isPrimaryVideo: false },
+      });
+      await tx.mediaSource.deleteMany({ where: { episodeId: ep.id, type: "VIDEO", provider: "YOUTUBE" } });
+      await tx.mediaSource.create({
         data: {
           episodeId: ep.id,
           type: "VIDEO",
@@ -503,13 +551,26 @@ export class AdminEpisodeService {
           embedUrl: `https://www.youtube-nocookie.com/embed/${preview.videoId}`,
           durationSeconds: body.durationSeconds ? Math.round(Number(body.durationSeconds)) : null,
           isPrimaryVideo: true,
+          isPrimaryAudio: false,
           status: preview.embeddable === false ? "EMBED_BLOCKED" : "ACTIVE",
           lastError: preview.reason,
           lastCheckedAt: new Date(),
         },
-      }),
-    ]);
-    // Pochette : si l'épisode n'en a pas, on ne force rien (la pochette du podcast reste la référence).
+      });
+      if (!ep.cover && preview.thumbnail) {
+        await tx.episode.update({
+          where: { id: ep.id },
+          data: { cover: preview.thumbnail },
+        });
+      }
+    });
+    await AuditService.logAction({
+      actorId: adminId,
+      action: "EPISODE_YOUTUBE_ATTACHED",
+      entityType: "EPISODE",
+      entityId: ep.id,
+      newState: { videoId: preview.videoId, url: preview.watchUrl },
+    }).catch(() => {});
     return this.get(ep.id);
   }
 
@@ -555,7 +616,7 @@ export class AdminEpisodeService {
     const items = [
       { key: "title", label: "Titre renseigné", ok: Boolean(full.title?.trim()) && full.title !== "Nouvel épisode" },
       { key: "podcast", label: "Podcast sélectionné", ok: Boolean(full.podcastId) },
-      { key: "language", label: "Langue renseignée", ok: Boolean(full.languageCode || full.podcast.primaryLanguageCode) },
+      { key: "language", label: "Langue renseignée", ok: Boolean(full.languageCode || full.secondaryLanguages?.length || full.podcast.primaryLanguageCode) },
       { key: "source", label: "Une source de lecture disponible", ok: hasPlayable },
       { key: "processing", label: "Traitement audio terminé", ok: !audioBusy },
       { key: "podcastStatus", label: "Podcast actif (ni suspendu ni archivé)", ok: podcastOpen },

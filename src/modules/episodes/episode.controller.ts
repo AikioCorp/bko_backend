@@ -52,7 +52,7 @@ export class EpisodeController {
     try {
       const search = req.query.q as string | undefined;
       const categorySlug = req.query.category as string | undefined;
-      const languageCode = req.query.lang as string | undefined;
+      const languageCode = (req.query.language || req.query.lang || req.query.languageCode) as string | undefined;
       const countryId = req.query.country as string | undefined;
       const mediaType = (req.query.mediaType as any) || "ALL";
       const duration = (req.query.duration as any) || "ALL";

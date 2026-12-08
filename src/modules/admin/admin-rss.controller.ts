@@ -6,6 +6,7 @@ import { RssUrlError } from "../rss/rss-url.service.js";
 import { prisma } from "../../config/prisma.js";
 import { parseImportSettings } from "../rss/rss-import-settings.js";
 import { SsrfProtectionService } from "../../services/ssrf-protection.service.js";
+import { LanguageValidationError, resolveLanguageMutation } from "../../utils/language.js";
 
 const sendSuccess = (res: Response, data: any, meta: any = null, code = 200) => res.status(code).json({ success: true, data, meta });
 const sendError = (res: Response, message: string, code = 400) => res.status(code).json({ success: false, error: message });
@@ -54,6 +55,9 @@ export class AdminRssController {
       });
 
     } catch (e: any) {
+      if (e instanceof LanguageValidationError) {
+        return sendError(res, e.message, e.status);
+      }
       if (e instanceof RssImportError || e instanceof RssUrlError) {
         const info = describeRssError(e);
         return sendError(res, info.message, info.httpStatus);
@@ -81,6 +85,13 @@ export class AdminRssController {
       const slugBase = name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/(^-|-$)/g, "");
       const slug = `${slugBase}-${Date.now()}`;
 
+      const langMutation = await resolveLanguageMutation(req.body, {
+        allowNullPrimary: false,
+        fallbackPrimary: "fr",
+      });
+      const resolvedPrimaryLanguageCode = langMutation?.primaryCode || languageCode || "fr";
+      const resolvedSecondaryLanguages = langMutation?.secondaryCodes ?? [];
+
       // Transaction atomique pour garantir que l'import est complètement initialisé
       const { podcast, rssFeed } = await prisma.$transaction(async (tx) => {
         // 1. Create podcast
@@ -90,13 +101,20 @@ export class AdminRssController {
             slug,
             description: description || "",
             cover: cover || "",
-            primaryLanguageCode: languageCode || "fr",
+            primaryLanguageCode: resolvedPrimaryLanguageCode,
             countryId: countryId || "ML",
             city,
             status: "DRAFT",
             creationSource: "ADMIN",
             ownershipStatus: "UNCLAIMED",
             managedByBamakoPodcast: false,
+            ...(resolvedSecondaryLanguages.length > 0
+              ? {
+                  secondaryLanguages: {
+                    create: resolvedSecondaryLanguages.map((code) => ({ languageCode: code })),
+                  },
+                }
+              : {}),
             categories: categoryIds && categoryIds.length > 0 ? {
               create: categoryIds.map((c: string) => ({ categoryId: c }))
             } : undefined
@@ -136,6 +154,9 @@ export class AdminRssController {
       }, null, 202);
 
     } catch (e: any) {
+      if (e instanceof LanguageValidationError) {
+        return sendError(res, e.message, e.status);
+      }
       if (e instanceof RssImportError || e instanceof RssUrlError) {
         const info = describeRssError(e);
         return sendError(res, info.message, info.httpStatus);

@@ -7,11 +7,13 @@ import { RssParserService, ParsedRssItem } from "../rss/rss-parser.service.js";
 import { YouTubeResolverService } from "./youtube-resolver.service.js";
 import { YouTubeWebSubService } from "./youtube-websub.service.js";
 import { ContentReviewService } from "../../services/content-review.service.js";
+import { YouTubeEpisodeMatcherService } from "./youtube-episode-matcher.service.js";
 
 export interface YouTubeImportSettings {
   autoPublish: boolean;
   autoSyncFuture?: boolean;
-  initialImportMode?: "SELECT" | "FUTURE_ONLY";
+  autoMergeAudioEpisodes?: boolean;
+  initialImportMode?: "SELECT" | "FUTURE_ONLY" | "ALL";
   futureSince?: string;
   includeKeywords?: string[];
   filterKeywords?: string[];
@@ -34,7 +36,9 @@ export class YouTubeChannelService {
     durationLabel?: string;
     publishedAt?: Date | null;
   }>> {
-    const targetUrl = customUrl ? `${customUrl.replace(/\/+$/, "")}/videos` : `https://www.youtube.com/channel/${channelId}/videos`;
+    const targetUrl = customUrl
+      ? `${YouTubeResolverService.normalizeYouTubeUrl(customUrl).replace(/\/+$/, "")}/videos`
+      : `https://www.youtube.com/channel/${channelId}/videos`;
     try {
       const res = await SsrfProtectionService.safeFetch(targetUrl, {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
@@ -150,7 +154,7 @@ export class YouTubeChannelService {
       items=[];let cursor=pageToken;const seen=new Set<string>();const started=Date.now();
       for(let n=0;n<5;n++){
         if(cursor){if(seen.has(cursor))throw new Error("YOUTUBE_PAGINATION_ERROR: Pagination répétée. Réessayez.");seen.add(cursor);}
-        const page=await YouTubeCatalogService.page(resolved.channelId,cursor);
+        const page=await YouTubeCatalogService.page(resolved.channelId,cursor,resolved.playlistId);
         items.push(...page.items);nextPageToken=page.nextPageToken;totalResults=page.totalResults;
         if(!nextPageToken||items.filter(i=>matches(i)&&i.embeddable!==false).length>=20||Date.now()-started>=8000)break;
         cursor=nextPageToken;
@@ -164,33 +168,115 @@ export class YouTubeChannelService {
       items=RssParserService.parseXml(feed.text).items;
     }
     const ids=items.map(i=>i.youtubeVideoId).filter(Boolean);
-    const imported=podcastId?await prisma.youtubeImportedVideo.findMany({where:{videoId:{in:ids},youtubeChannel:{podcastId}},select:{videoId:true,localEpisodeId:true}}):[];
-    const map=new Map(imported.map(i=>[i.videoId,i.localEpisodeId]));
-    const videos=items.map(i=>({videoId:i.youtubeVideoId,youtubeVideoId:i.youtubeVideoId,title:i.title,description:i.description,publishedAt:i.pubDate,thumbnailUrl:i.thumbnailUrl,canonicalUrl:i.enclosureUrl,durationSeconds:i.durationKnown?i.durationSeconds:null,durationLabel:i.durationKnown?this.formatDuration(i.durationSeconds):"Durée inconnue",embeddable:i.embeddable??null,isLikelyShort:likelyShort(i),alreadyImported:map.has(i.youtubeVideoId),isAlreadyImported:map.has(i.youtubeVideoId),localEpisodeId:map.get(i.youtubeVideoId)||null}));
-    return {channel:resolved,hasApiKey:YouTubeCatalogService.available,source:YouTubeCatalogService.available?"API":"RECENT_FEED",nextPageToken,totalResults,videosCount:videos.length,discoveryMode:options.mode,discoveryStats:{scanned:videos.length,matching:videos.filter(i=>matches(i)).length,excluded:videos.filter(i=>!matches(i)).length,eligible:videos.filter(i=>matches(i)&&i.embeddable!==false&&!i.isAlreadyImported).length},videos,items:videos,note:YouTubeCatalogService.available?"Vidéos chargées depuis l’API YouTube. Parcourez les pages pour retrouver les anciennes vidéos.":"Vidéos récentes uniquement : ce flux ne contient pas toute la chaîne. Configurez la clé YouTube du serveur pour parcourir les archives."};
+    const [imported, existingYoutubeSources, podcastForMatching] = await Promise.all([
+      podcastId
+        ? prisma.youtubeImportedVideo.findMany({where:{videoId:{in:ids},youtubeChannel:{podcastId}},select:{videoId:true,localEpisodeId:true}})
+        : Promise.resolve([]),
+      podcastId && ids.length > 0
+        ? prisma.mediaSource.findMany({where:{episode:{podcastId},type:"VIDEO",provider:"YOUTUBE",externalId:{in:ids}},select:{externalId:true,episodeId:true}})
+        : Promise.resolve([]),
+      podcastId
+        ? prisma.podcast.findUnique({
+            where: { id: podcastId },
+            select: {
+              name: true,
+              episodes: {
+                where: {
+                  status: { not: "ARCHIVED" },
+                  mediaSources: { some: { type: "AUDIO" } },
+                  NOT: { mediaSources: { some: { type: "VIDEO", provider: "YOUTUBE" } } },
+                },
+                select: {
+                  id: true,
+                  title: true,
+                  publishedAt: true,
+                  durationSeconds: true,
+                  episodeNumber: true,
+                  episodeType: true,
+                  cover: true,
+                  season: { select: { number: true } },
+                },
+              },
+            },
+          })
+        : Promise.resolve(null),
+    ]);
+    const map=new Map<string, string | null>(imported.map(i=>[i.videoId,i.localEpisodeId]));
+    for (const src of existingYoutubeSources) {
+      if (src.externalId && !map.has(src.externalId)) map.set(src.externalId, src.episodeId);
+    }
+    const audioCandidates = (podcastForMatching?.episodes || []).map((ep) => ({
+      id: ep.id,
+      title: ep.title,
+      publishedAt: ep.publishedAt,
+      durationSeconds: ep.durationSeconds,
+      episodeNumber: ep.episodeNumber,
+      seasonNumber: ep.season?.number ?? null,
+      episodeType: ep.episodeType,
+      cover: ep.cover,
+    }));
+    const claimedAudioEpisodeIds = new Set<string>();
+    const videos=items.map(i=>{
+      const alreadyLinked = map.has(i.youtubeVideoId);
+      let match: ReturnType<typeof YouTubeEpisodeMatcherService.findBestMatchingAudioEpisode> = null;
+      if (!alreadyLinked && audioCandidates.length > 0) {
+        const remaining = audioCandidates.filter((c) => !claimedAudioEpisodeIds.has(c.id));
+        match = YouTubeEpisodeMatcherService.findBestMatchingAudioEpisode(
+          { videoId: i.youtubeVideoId, title: i.title, publishedAt: i.pubDate, durationSeconds: i.durationKnown ? i.durationSeconds : null },
+          remaining,
+          podcastForMatching?.name
+        );
+        if (match) claimedAudioEpisodeIds.add(match.episode.id);
+      }
+      return {
+        videoId:i.youtubeVideoId,
+        youtubeVideoId:i.youtubeVideoId,
+        title:i.title,
+        description:i.description,
+        publishedAt:i.pubDate,
+        thumbnailUrl:i.thumbnailUrl,
+        canonicalUrl:i.enclosureUrl,
+        durationSeconds:i.durationKnown?i.durationSeconds:null,
+        durationLabel:i.durationKnown?this.formatDuration(i.durationSeconds):"Durée inconnue",
+        embeddable:i.embeddable??null,
+        isLikelyShort:likelyShort(i),
+        alreadyImported:alreadyLinked,
+        isAlreadyImported:alreadyLinked,
+        localEpisodeId:map.get(i.youtubeVideoId)||null,
+        matchedEpisodeId:match?.episode.id||null,
+        matchedEpisodeTitle:match?.episode.title||null,
+        matchScore:match?.score??null,
+        matchReason:match?.reason||null,
+        willMergeWithAudio:Boolean(match),
+      };
+    });
+    return {channel:resolved,hasApiKey:YouTubeCatalogService.available,source:YouTubeCatalogService.available?"API":"RECENT_FEED",nextPageToken,totalResults,videosCount:videos.length,discoveryMode:options.mode,discoveryStats:{scanned:videos.length,matching:videos.filter(i=>matches(i)).length,excluded:videos.filter(i=>!matches(i)).length,eligible:videos.filter(i=>matches(i)&&i.embeddable!==false&&!i.isAlreadyImported).length,mergeable:videos.filter(i=>i.willMergeWithAudio).length},videos,items:videos,note:YouTubeCatalogService.available?"Vidéos chargées depuis l’API YouTube. Parcourez les pages pour retrouver les anciennes vidéos.":"Vidéos récentes uniquement : ce flux ne contient pas toute la chaîne. Configurez la clé YouTube du serveur pour parcourir les archives."};
   }
 
   static normalizeSettings(input:any={},previous:any={}):YouTubeImportSettings {
-    const schema=z.object({autoPublish:z.boolean().optional(),autoSyncFuture:z.boolean().optional(),excludeShorts:z.boolean().optional(),keepManualEdits:z.boolean().optional(),filterKeywords:z.array(z.string().trim().min(1).max(100)).max(30).optional(),includeKeywords:z.array(z.string().trim().min(1).max(100)).max(30).optional(),excludeKeywords:z.array(z.string().trim().min(1).max(100)).max(30).optional(),initialImportMode:z.enum(["SELECT","FUTURE_ONLY"]).optional(),importScope:z.enum(["ALL","LAST_10","SELECT"]).optional(),futureSince:z.string().datetime().optional()});
+    const schema=z.object({autoPublish:z.boolean().optional(),autoSyncFuture:z.boolean().optional(),autoMergeAudioEpisodes:z.boolean().optional(),excludeShorts:z.boolean().optional(),keepManualEdits:z.boolean().optional(),filterKeywords:z.array(z.string().trim().min(1).max(100)).max(30).optional(),includeKeywords:z.array(z.string().trim().min(1).max(100)).max(30).optional(),excludeKeywords:z.array(z.string().trim().min(1).max(100)).max(30).optional(),initialImportMode:z.enum(["SELECT","FUTURE_ONLY","ALL"]).optional(),importScope:z.enum(["ALL","LAST_10","SELECT"]).optional(),futureSince:z.string().datetime().optional()});
     const parsed=schema.parse(input);
-    return {autoPublish:false,autoSyncFuture:true,excludeShorts:true,keepManualEdits:true,importScope:"SELECT",excludeKeywords:[],...previous,...parsed,filterKeywords:parsed.filterKeywords??parsed.includeKeywords??previous.filterKeywords??previous.includeKeywords??[]};
+    return {autoPublish:false,autoSyncFuture:true,autoMergeAudioEpisodes:true,excludeShorts:true,keepManualEdits:true,importScope:"SELECT",excludeKeywords:[],...previous,...parsed,filterKeywords:parsed.filterKeywords??parsed.includeKeywords??previous.filterKeywords??previous.includeKeywords??[]};
   }
 
   /**
-   * Connecte une chaîne YouTube à une émission existante ou nouvelle.
+   * Connecte une chaîne ou playlist YouTube à une émission existante ou nouvelle.
    */
   static async connectChannel(
     userId: string,
     podcastId: string,
     payload: {
-      channelId: string;
-      channelTitle: string;
+      url?: string;
+      channelUrl?: string;
+      playlistId?: string;
+      channelId?: string;
+      channelTitle?: string;
       channelDescription?: string;
       channelHandle?: string;
       thumbnailUrl?: string;
       customUrl?: string;
       uploadsPlaylistId?: string;
-      feedUrl: string;
+      feedUrl?: string;
       selectedVideoIds?: string[];
       settings?: Partial<YouTubeImportSettings>;
     },
@@ -208,29 +294,56 @@ export class YouTubeChannelService {
     const podcast = await prisma.podcast.findUnique({ where: { id: podcastId } });
     if (!podcast) throw new Error("PODCAST_NOT_FOUND: Émission introuvable.");
 
-    if(!/^UC[\w-]{22}$/.test(payload.channelId))throw new Error("INVALID_CHANNEL_ID");
+    const feedPlaylistMatch = payload.feedUrl?.match(/[?&]playlist_id=([a-zA-Z0-9_-]{10,64})/i);
+    const explicitPlaylistId =
+      payload.playlistId ||
+      (payload.uploadsPlaylistId && !payload.uploadsPlaylistId.startsWith("UU") ? payload.uploadsPlaylistId : undefined) ||
+      feedPlaylistMatch?.[1];
+    const resolveTarget =
+      explicitPlaylistId ||
+      payload.url ||
+      payload.channelUrl ||
+      payload.channelId;
+
+    if (!resolveTarget) {
+      throw new Error("INVALID_CHANNEL_ID");
+    }
+    if (!explicitPlaylistId && !payload.url && !payload.channelUrl && payload.channelId && !/^UC[\w-]{22}$/.test(payload.channelId)) {
+      throw new Error("INVALID_CHANNEL_ID");
+    }
+
     const selection=z.array(z.string().regex(/^[\w-]{11}$/)).max(500).parse(payload.selectedVideoIds??[]);
     const importSettings=this.normalizeSettings(payload.settings);
     const futureOnly=importSettings.initialImportMode==="FUTURE_ONLY";
-    if(!futureOnly&&!selection.length)throw new Error("EMPTY_SELECTION: Sélectionnez au moins une vidéo, ou choisissez de suivre uniquement les prochaines publications.");
+    const importAll=importSettings.initialImportMode==="ALL";
+    if(!futureOnly&&!importAll&&!selection.length)throw new Error("EMPTY_SELECTION: Sélectionnez au moins une vidéo, ou choisissez de suivre uniquement les prochaines publications.");
+
+    const canonical=await YouTubeResolverService.resolveChannel(resolveTarget);
     const previous=await prisma.youtubeChannelSync.findUnique({where:{podcastId}});
-    if(previous && previous.channelId!==payload.channelId)throw new Error("CHANNEL_ALREADY_CONNECTED: Déconnectez la chaîne actuelle avant d’en associer une autre.");
-    const canonical=await YouTubeResolverService.resolveChannel(payload.channelId);
-    payload={...payload,channelTitle:canonical.title,feedUrl:canonical.feedUrl,uploadsPlaylistId:canonical.uploadsPlaylistId};
+    if(previous && (previous.channelId!==canonical.channelId || (canonical.playlistId && previous.uploadsPlaylistId && previous.uploadsPlaylistId!==canonical.playlistId))) {
+      throw new Error("CHANNEL_ALREADY_CONNECTED: Déconnectez la chaîne actuelle avant d’en associer une autre.");
+    }
+    const resolvedChannelId = canonical.channelId;
+    const resolvedTitle = payload.channelTitle?.trim() || canonical.title;
+    const resolvedFeedUrl = canonical.feedUrl;
+    const resolvedUploadsPlaylistId = canonical.uploadsPlaylistId;
+    const resolvedCustomUrl = payload.customUrl || canonical.customUrl || null;
+    const resolvedThumb = payload.thumbnailUrl || canonical.thumbnailUrl || null;
+
     importSettings.futureSince=(previous?.importSettings as any)?.futureSince || previous?.createdAt?.toISOString() || new Date().toISOString();
     const webSubSecret = crypto.randomBytes(24).toString("hex");
 
     const channelSync = await prisma.youtubeChannelSync.upsert({
       where: { podcastId },
       update: {
-        channelId: payload.channelId,
-        channelTitle: payload.channelTitle,
+        channelId: resolvedChannelId,
+        channelTitle: resolvedTitle,
         channelDescription: payload.channelDescription || null,
         channelHandle: payload.channelHandle || null,
-        thumbnailUrl: payload.thumbnailUrl || null,
-        customUrl: payload.customUrl || null,
-        uploadsPlaylistId: payload.uploadsPlaylistId || `UU${payload.channelId.slice(2)}`,
-        feedUrl: payload.feedUrl,
+        thumbnailUrl: resolvedThumb,
+        customUrl: resolvedCustomUrl,
+        uploadsPlaylistId: resolvedUploadsPlaylistId,
+        feedUrl: resolvedFeedUrl,
         syncEnabled: importSettings.autoSyncFuture !== false,
         nextSyncAt: importSettings.autoSyncFuture !== false ? new Date() : null,
         syncStatus: futureOnly ? (importSettings.autoSyncFuture !== false ? "IDLE" : "PAUSED") : "PENDING",
@@ -240,14 +353,14 @@ export class YouTubeChannelService {
       },
       create: {
         podcastId,
-        channelId: payload.channelId,
-        channelTitle: payload.channelTitle,
+        channelId: resolvedChannelId,
+        channelTitle: resolvedTitle,
         channelDescription: payload.channelDescription || null,
         channelHandle: payload.channelHandle || null,
-        thumbnailUrl: payload.thumbnailUrl || null,
-        customUrl: payload.customUrl || null,
-        uploadsPlaylistId: payload.uploadsPlaylistId || `UU${payload.channelId.slice(2)}`,
-        feedUrl: payload.feedUrl,
+        thumbnailUrl: resolvedThumb,
+        customUrl: resolvedCustomUrl,
+        uploadsPlaylistId: resolvedUploadsPlaylistId,
+        feedUrl: resolvedFeedUrl,
         syncEnabled: importSettings.autoSyncFuture !== false,
         nextSyncAt: importSettings.autoSyncFuture !== false ? new Date() : null,
         syncStatus: futureOnly ? (importSettings.autoSyncFuture !== false ? "IDLE" : "PAUSED") : "PENDING",
@@ -257,7 +370,7 @@ export class YouTubeChannelService {
     });
 
     // Enclencher l'abonnement WebSub en tâche de fond
-    if(importSettings.autoSyncFuture !== false) void YouTubeWebSubService.subscribe(payload.channelId, webSubSecret).then(async (res) => {
+    if(importSettings.autoSyncFuture !== false) void YouTubeWebSubService.subscribe(resolvedChannelId, webSubSecret).then(async (res) => {
       await prisma.youtubeChannelSync.update({
         where: { id: channelSync.id },
         data: { webSubStatus: res.success ? "ACTIVE" : "FAILED" },
@@ -272,7 +385,7 @@ export class YouTubeChannelService {
         payload: {
           youtubeChannelSyncId: channelSync.id,
           podcastId,
-          selectedVideoIds: selection,
+          ...(selection.length > 0 ? { selectedVideoIds: selection } : {}),
         },
         status: "PENDING",
       },
@@ -501,14 +614,38 @@ export class YouTubeChannelService {
     }
 
     if (deleteEpisodes) {
-      // Suppression explicite demandée par l'utilisateur
+      // Suppression explicite demandée par l'utilisateur :
+      // Protège les épisodes fusionnés contenant de l'audio (seule la source YouTube est retirée).
       const imported = await prisma.youtubeImportedVideo.findMany({
         where: { youtubeChannelId: channel.id, localEpisodeId: { not: null } },
-        select: { localEpisodeId: true },
+        select: {
+          localEpisodeId: true,
+          localEpisode: {
+            select: {
+              mediaSources: { select: { type: true } },
+            },
+          },
+        },
       });
-      const epIds = imported.map((i) => i.localEpisodeId as string);
-      if (epIds.length > 0) {
-        await prisma.episode.deleteMany({ where: { id: { in: epIds } } });
+      const pureVideoEpisodeIds: string[] = [];
+      const mergedAudioEpisodeIds: string[] = [];
+      for (const item of imported) {
+        if (!item.localEpisodeId) continue;
+        const hasAudio = item.localEpisode?.mediaSources.some((m) => m.type === "AUDIO");
+        if (hasAudio) mergedAudioEpisodeIds.push(item.localEpisodeId);
+        else pureVideoEpisodeIds.push(item.localEpisodeId);
+      }
+      if (mergedAudioEpisodeIds.length > 0) {
+        await prisma.mediaSource.deleteMany({
+          where: {
+            episodeId: { in: mergedAudioEpisodeIds },
+            type: "VIDEO",
+            provider: "YOUTUBE",
+          },
+        });
+      }
+      if (pureVideoEpisodeIds.length > 0) {
+        await prisma.episode.deleteMany({ where: { id: { in: pureVideoEpisodeIds } } });
       }
     }
 
@@ -583,15 +720,17 @@ export class YouTubeChannelService {
     if(!isAdmin){const member=await prisma.podcastMember.findUnique({where:{podcastId_userId:{podcastId,userId}}});if(!member||!["OWNER","ADMIN"].includes(member.role))throw new Error("FORBIDDEN");}
     const channel=await prisma.youtubeChannelSync.findUnique({where:{podcastId}});
     if(!channel)throw new Error("YOUTUBE_NOT_CONNECTED");
+    const isCustomPlaylist = Boolean(channel.uploadsPlaylistId && !channel.uploadsPlaylistId.startsWith("UU"));
     if(options.selectedVideoIds!==undefined){
       const ids=z.array(z.string().regex(/^[\w-]{11}$/)).min(1).max(500).parse(options.selectedVideoIds);
       // Check ownership of the selected videos before scheduling any mutation.
-      const videos=await YouTubeCatalogService.videos(ids,channel.channelId);
+      const videos=await YouTubeCatalogService.videos(ids,channel.channelId,isCustomPlaylist);
       if(videos.length!==new Set(ids).size)throw new Error("VIDEOS_UNAVAILABLE: Certaines vidéos ne sont plus accessibles. Actualisez la sélection.");
       await prisma.jobQueueItem.create({data:{queueName:"youtube-importer",jobType:"YOUTUBE_INITIAL_IMPORT",payload:{youtubeChannelSyncId:channel.id,podcastId,selectedVideoIds:ids},maxAttempts:5}});
       return {selectedCount:ids.length,syncStatus:"PENDING",message:"Importation des archives placée en file d’attente."};
     }
-    return this.previewChannel(channel.channelId,podcastId,options.pageToken,{mode:options.mode});
+    const previewTarget = isCustomPlaylist && channel.uploadsPlaylistId ? channel.uploadsPlaylistId : channel.channelId;
+    return this.previewChannel(previewTarget,podcastId,options.pageToken,{mode:options.mode});
   }
 
   /**

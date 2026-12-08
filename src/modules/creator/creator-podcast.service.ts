@@ -3,6 +3,7 @@ import { slugify, CreatorProfileService } from "./creator-profile.service.js";
 import { MarketService } from "../markets/market.service.js";
 import { PodcastMemberRole, PodcastStatus } from "@prisma/client";
 import { ContentReviewService } from "../../services/content-review.service.js";
+import { formatPodcastLanguages, resolveLanguageMutation } from "../../utils/language.js";
 
 export class CreatorPodcastService {
   static async listCreatorPodcasts(userId: string) {
@@ -13,6 +14,7 @@ export class CreatorPodcastService {
           include: {
             country: true,
             primaryLanguage: true,
+            secondaryLanguages: { include: { language: true } },
             _count: { select: { episodes: true, followers: true } },
           },
         },
@@ -20,7 +22,7 @@ export class CreatorPodcastService {
     });
 
     return memberships.map((m) => ({
-      ...m.podcast,
+      ...formatPodcastLanguages(m.podcast),
       role: m.role,
     }));
   }
@@ -37,6 +39,7 @@ export class CreatorPodcastService {
       include: {
         country: true,
         primaryLanguage: true,
+        secondaryLanguages: { include: { language: true } },
         categories: { include: { category: true } },
         topics: { include: { topic: true } },
         members: { include: { user: { select: { id: true, fullName: true, email: true, avatar: true } } } },
@@ -45,7 +48,7 @@ export class CreatorPodcastService {
       },
     });
 
-    return { ...podcast, userRole: member.role };
+    return podcast ? { ...formatPodcastLanguages(podcast), userRole: member.role } : null;
   }
 
   static async createPodcast(
@@ -58,6 +61,13 @@ export class CreatorPodcastService {
       banner?: string;
       countryId?: string;
       primaryLanguageCode?: string;
+      languageCode?: string;
+      language?: any;
+      languageId?: string;
+      languageCodes?: string[];
+      languages?: any[];
+      secondaryLanguageCodes?: string[];
+      secondaryLanguages?: any[];
       categoryIds?: string[];
       topicIds?: string[];
       website?: string;
@@ -101,6 +111,13 @@ export class CreatorPodcastService {
       ? PodcastStatus.PENDING_REVIEW
       : PodcastStatus.DRAFT;
 
+    const langMutation = await resolveLanguageMutation(data, {
+      allowNullPrimary: false,
+      fallbackPrimary: "fr",
+    });
+    const primaryLanguageCode = langMutation?.primaryCode || "fr";
+    const secondaryLanguageCodes = langMutation?.secondaryCodes ?? [];
+
     const podcast = await prisma.podcast.create({
       data: {
         name: data.name,
@@ -110,7 +127,7 @@ export class CreatorPodcastService {
         cover: data.cover,
         banner: data.banner,
         countryId: countryCode,
-        primaryLanguageCode: data.primaryLanguageCode || "fr",
+        primaryLanguageCode,
         status: initialStatus,
         ownershipStatus: "CLAIMED",
         creationSource: "CREATOR",
@@ -121,6 +138,13 @@ export class CreatorPodcastService {
             role: PodcastMemberRole.OWNER,
           },
         },
+        ...(secondaryLanguageCodes.length > 0
+          ? {
+              secondaryLanguages: {
+                create: secondaryLanguageCodes.map((languageCode) => ({ languageCode })),
+              },
+            }
+          : {}),
         ...(data.categoryIds
           ? {
               categories: {
@@ -139,12 +163,13 @@ export class CreatorPodcastService {
       include: {
         country: true,
         primaryLanguage: true,
+        secondaryLanguages: { include: { language: true } },
         categories: { include: { category: true } },
         topics: { include: { topic: true } },
       },
     });
 
-    return podcast;
+    return formatPodcastLanguages(podcast);
   }
 
   static async updatePodcast(
@@ -158,6 +183,13 @@ export class CreatorPodcastService {
       banner?: string;
       countryId?: string;
       primaryLanguageCode?: string;
+      languageCode?: string;
+      language?: any;
+      languageId?: string;
+      languageCodes?: string[];
+      languages?: any[];
+      secondaryLanguageCodes?: string[];
+      secondaryLanguages?: any[];
       website?: string;
       status?: PodcastStatus;
     }
@@ -198,12 +230,27 @@ export class CreatorPodcastService {
     // ni court-circuiter la validation, ni s'auto-approuver.
     // Liste blanche : le corps de la requête n'est jamais répandu tel quel dans la base
     // (sinon un créateur pourrait s'attribuer isOfficial, ownershipStatus, qualityScore…).
+    const existingForLang = await prisma.podcast.findUnique({
+      where: { id: podcastId },
+      select: { primaryLanguageCode: true },
+    });
+    if (!existingForLang) throw new Error("PODCAST_NOT_FOUND");
+
     const input = data as Record<string, any>;
     const requestedStatus = input.status as PodcastStatus | undefined;
     const rest: Record<string, any> = {};
-    for (const key of ["name", "description", "shortDescription", "cover", "banner", "countryId", "primaryLanguageCode", "website", "city"]) {
+    for (const key of ["name", "description", "shortDescription", "cover", "banner", "countryId", "website", "city"]) {
       if (input[key] !== undefined) rest[key] = input[key];
     }
+
+    const langMutation = await resolveLanguageMutation(input, {
+      currentPrimary: existingForLang.primaryLanguageCode,
+      allowNullPrimary: false,
+    });
+    if (langMutation?.primaryCode) {
+      rest.primaryLanguageCode = langMutation.primaryCode;
+    }
+
     const categoryIds: string[] | undefined = Array.isArray(input.categoryIds) ? input.categoryIds : undefined;
     const topicIds: string[] | undefined = Array.isArray(input.topicIds) ? input.topicIds : undefined;
     let statusChange: { status: PodcastStatus } | undefined;
@@ -223,7 +270,22 @@ export class CreatorPodcastService {
       }
     }
 
-    return prisma.$transaction(async (tx) => {
+    const updated = await prisma.$transaction(async (tx) => {
+      if (langMutation) {
+        if (langMutation.secondaryCodes !== undefined) {
+          await tx.podcastLanguage.deleteMany({ where: { podcastId } });
+          if (langMutation.secondaryCodes.length > 0) {
+            await tx.podcastLanguage.createMany({
+              data: langMutation.secondaryCodes.map((languageCode) => ({ podcastId, languageCode })),
+              skipDuplicates: true,
+            });
+          }
+        } else if (langMutation.removePrimaryFromSecondary && langMutation.primaryCode) {
+          await tx.podcastLanguage.deleteMany({
+            where: { podcastId, languageCode: langMutation.primaryCode },
+          });
+        }
+      }
       if (categoryIds) {
         await tx.podcastCategory.deleteMany({ where: { podcastId } });
         await tx.podcastCategory.createMany({ data: categoryIds.map((categoryId) => ({ podcastId, categoryId })), skipDuplicates: true });
@@ -239,9 +301,17 @@ export class CreatorPodcastService {
           ...(statusChange ?? {}),
           ...(newSlug ? { slug: newSlug } : {}),
         },
-        include: { categories: { include: { category: true } }, topics: { include: { topic: true } } },
+        include: {
+          country: true,
+          primaryLanguage: true,
+          secondaryLanguages: { include: { language: true } },
+          categories: { include: { category: true } },
+          topics: { include: { topic: true } },
+        },
       });
     });
+
+    return formatPodcastLanguages(updated);
   }
 
   static async archivePodcast(userId: string, podcastId: string) {

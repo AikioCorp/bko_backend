@@ -6,6 +6,7 @@ import { YouTubeChannelService } from "../youtube/youtube-channel.service.js";
 import { YouTubeResolverService } from "../youtube/youtube-resolver.service.js";
 import { slugify } from "../creator/creator-profile.service.js";
 import { sendSuccess, sendError } from "../../utils/response.js";
+import { LanguageValidationError, resolveLanguageMutation } from "../../utils/language.js";
 
 export class AdminYouTubeController {
   /**
@@ -48,7 +49,13 @@ export class AdminYouTubeController {
       // Résolution de la chaîne
       const channel = await YouTubeResolverService.resolveChannel(channelUrl);
 
-      if(req.body.initialImportMode!=="FUTURE_ONLY" && (!Array.isArray(selectedVideoIds)||!selectedVideoIds.length))return sendError(res,"Sélectionnez au moins une vidéo.","EMPTY_SELECTION",400);
+      if (
+        req.body.initialImportMode !== "FUTURE_ONLY" &&
+        req.body.initialImportMode !== "ALL" &&
+        (!Array.isArray(selectedVideoIds) || !selectedVideoIds.length)
+      ) {
+        return sendError(res, "Sélectionnez au moins une vidéo.", "EMPTY_SELECTION", 400);
+      }
       let targetPodcastId = existingPodcastId;
 
       if (!targetPodcastId) {
@@ -66,6 +73,13 @@ export class AdminYouTubeController {
           slug = `${slugBase}-${c}`;
         }
 
+        const langMutation = await resolveLanguageMutation(req.body, {
+          allowNullPrimary: false,
+          fallbackPrimary: "fr",
+        });
+        const resolvedPrimaryLanguageCode = langMutation?.primaryCode || languageCode || "fr";
+        const resolvedSecondaryLanguages = langMutation?.secondaryCodes ?? [];
+
         const podcast = await prisma.podcast.create({
           data: {
             name,
@@ -73,12 +87,19 @@ export class AdminYouTubeController {
             description: description || channel.description || `Chaîne YouTube ${channel.title}`,
             shortDescription: (description || channel.description || "").slice(0, 160),
             cover: cover || channel.thumbnailUrl || "",
-            primaryLanguageCode: languageCode || "fr",
+            primaryLanguageCode: resolvedPrimaryLanguageCode,
             countryId,
             status: autoPublish ? "PUBLISHED" : "DRAFT",
             creationSource: "ADMIN",
             ownershipStatus: "UNCLAIMED",
             managedByBamakoPodcast: true,
+            ...(resolvedSecondaryLanguages.length > 0
+              ? {
+                  secondaryLanguages: {
+                    create: resolvedSecondaryLanguages.map((code) => ({ languageCode: code })),
+                  },
+                }
+              : {}),
             categories: categoryIds && categoryIds.length > 0 ? {
               create: categoryIds.map((cid: string) => ({ categoryId: cid })),
             } : undefined,
@@ -101,6 +122,7 @@ export class AdminYouTubeController {
         targetPodcastId,
         {
           channelId: channel.channelId,
+          playlistId: channel.playlistId,
           channelTitle: channel.title,
           channelDescription: channel.description,
           thumbnailUrl: channel.thumbnailUrl,
@@ -111,6 +133,7 @@ export class AdminYouTubeController {
           settings: {
             autoPublish: !!autoPublish,
             autoSyncFuture: req.body.autoSyncFuture !== false,
+            autoMergeAudioEpisodes: req.body.autoMergeAudioEpisodes !== false,
             initialImportMode: req.body.initialImportMode || "SELECT",
             excludeShorts: req.body.excludeShorts !== false,
             keepManualEdits: true,
@@ -127,7 +150,58 @@ export class AdminYouTubeController {
       );
     } catch (err: any) {
       if(createdPodcastId)await prisma.podcast.delete({where:{id:createdPodcastId}}).catch(cleanup=>console.error("[YouTube import cleanup]",cleanup.message));
+      if (err instanceof LanguageValidationError) return sendError(res, err.message, err.code, err.status);
       return sendError(res, err.message || "Erreur lors de la création de l'import.", "ADMIN_YOUTUBE_ERROR", 400);
+    }
+  }
+
+  /**
+   * POST /admin/podcasts/:podcastId/youtube/connect
+   * Connecte une chaîne ou playlist YouTube directement à une émission existante (sans créer de doublon d'émission)
+   */
+  static async connectChannel(req: AuthenticatedRequest, res: Response) {
+    try {
+      const podcastId = req.params.podcastId;
+      const body = req.body || {};
+      const settings = {
+        ...(body.settings || {}),
+        ...(body.autoPublish !== undefined ? { autoPublish: !!body.autoPublish } : {}),
+        ...(body.autoSyncFuture !== undefined ? { autoSyncFuture: body.autoSyncFuture !== false } : {}),
+        ...(body.autoMergeAudioEpisodes !== undefined
+          ? { autoMergeAudioEpisodes: body.autoMergeAudioEpisodes !== false }
+          : {}),
+        ...(body.initialImportMode !== undefined ? { initialImportMode: body.initialImportMode } : {}),
+        ...(body.excludeShorts !== undefined ? { excludeShorts: body.excludeShorts !== false } : {}),
+      };
+
+      const data = await YouTubeChannelService.connectChannel(
+        req.user!.id,
+        podcastId,
+        {
+          url: body.url,
+          channelUrl: body.channelUrl,
+          playlistId: body.playlistId,
+          channelId: body.channelId,
+          channelTitle: body.channelTitle,
+          channelDescription: body.channelDescription,
+          channelHandle: body.channelHandle,
+          thumbnailUrl: body.thumbnailUrl,
+          customUrl: body.customUrl,
+          uploadsPlaylistId: body.uploadsPlaylistId,
+          feedUrl: body.feedUrl,
+          selectedVideoIds: body.selectedVideoIds,
+          settings,
+        },
+        true
+      );
+      return sendSuccess(res, { podcastId, ...data }, data.message);
+    } catch (err: any) {
+      const status = err.message?.startsWith("PODCAST_NOT_FOUND")
+        ? 404
+        : err.message?.startsWith("CHANNEL_ALREADY_CONNECTED")
+          ? 409
+          : 400;
+      return sendError(res, err.message || "Erreur lors de la connexion YouTube.", "ADMIN_YOUTUBE_ERROR", status);
     }
   }
 
@@ -254,11 +328,34 @@ export class AdminYouTubeController {
       if (deleteEpisodes) {
         const imported = await prisma.youtubeImportedVideo.findMany({
           where: { youtubeChannelId: channel.id, localEpisodeId: { not: null } },
-          select: { localEpisodeId: true },
+          select: {
+            localEpisodeId: true,
+            localEpisode: {
+              select: {
+                mediaSources: { select: { type: true } },
+              },
+            },
+          },
         });
-        const epIds = imported.map((i) => i.localEpisodeId as string);
-        if (epIds.length > 0) {
-          await prisma.episode.deleteMany({ where: { id: { in: epIds } } });
+        const pureVideoEpisodeIds: string[] = [];
+        const mergedAudioEpisodeIds: string[] = [];
+        for (const item of imported) {
+          if (!item.localEpisodeId) continue;
+          const hasAudio = item.localEpisode?.mediaSources.some((m) => m.type === "AUDIO");
+          if (hasAudio) mergedAudioEpisodeIds.push(item.localEpisodeId);
+          else pureVideoEpisodeIds.push(item.localEpisodeId);
+        }
+        if (mergedAudioEpisodeIds.length > 0) {
+          await prisma.mediaSource.deleteMany({
+            where: {
+              episodeId: { in: mergedAudioEpisodeIds },
+              type: "VIDEO",
+              provider: "YOUTUBE",
+            },
+          });
+        }
+        if (pureVideoEpisodeIds.length > 0) {
+          await prisma.episode.deleteMany({ where: { id: { in: pureVideoEpisodeIds } } });
         }
       }
 

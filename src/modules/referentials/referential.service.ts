@@ -1,4 +1,5 @@
 import { prisma } from "../../config/prisma.js";
+import { formatPodcastLanguages } from "../../utils/language.js";
 
 export class ReferentialService {
   static async getCategories(hasContentOnly = false) {
@@ -150,25 +151,87 @@ export class ReferentialService {
                   },
                 },
               },
+              {
+                episodes: {
+                  some: {
+                    status: "PUBLISHED",
+                    podcast: { status: "PUBLISHED" },
+                  },
+                },
+              },
+              {
+                secondaryEpisodes: {
+                  some: {
+                    episode: {
+                      status: "PUBLISHED",
+                      podcast: { status: "PUBLISHED" },
+                    },
+                  },
+                },
+              },
             ],
           }
         : undefined,
-      include: { _count: { select: { primaryPodcasts: true } } },
+      include: {
+        _count: {
+          select: {
+            primaryPodcasts: true,
+            secondaryPodcasts: true,
+            episodes: true,
+            secondaryEpisodes: true,
+          },
+        },
+      },
     });
   }
 
   static async getLanguageByCode(code: string) {
-    return prisma.language.findUnique({
+    const lang = await prisma.language.findUnique({
       where: { code },
       include: {
         primaryPodcasts: {
           where: { status: "PUBLISHED" },
           include: {
             country: true,
+            primaryLanguage: true,
+            secondaryLanguages: { include: { language: true } },
             categories: { include: { category: true } },
+          },
+        },
+        secondaryPodcasts: {
+          where: { podcast: { status: "PUBLISHED" } },
+          include: {
+            podcast: {
+              include: {
+                country: true,
+                primaryLanguage: true,
+                secondaryLanguages: { include: { language: true } },
+                categories: { include: { category: true } },
+              },
+            },
           },
         },
       },
     });
+    if (!lang) return null;
+
+    const seen = new Set<string>();
+    const allPodcasts: any[] = [];
+    for (const p of lang.primaryPodcasts) {
+      seen.add(p.id);
+      allPodcasts.push(formatPodcastLanguages(p));
+    }
+    for (const sp of lang.secondaryPodcasts) {
+      if (sp.podcast && !seen.has(sp.podcast.id)) {
+        seen.add(sp.podcast.id);
+        allPodcasts.push(formatPodcastLanguages(sp.podcast));
+      }
+    }
+
+    return {
+      ...lang,
+      primaryPodcasts: lang.primaryPodcasts.map((p) => formatPodcastLanguages(p)),
+      podcasts: allPodcasts,
+    };
   }
 }

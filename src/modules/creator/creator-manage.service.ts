@@ -3,6 +3,7 @@ import { prisma } from "../../config/prisma.js";
 import { StorageFactory } from "../../services/storage/storage.factory.js";
 import { SsrfProtectionService } from "../../services/ssrf-protection.service.js";
 import { MediaResolverService } from "./media-resolver.service.js";
+import { formatEpisodeLanguages, resolveLanguageMutation } from "../../utils/language.js";
 
 const WRITERS: PodcastMemberRole[] = ["OWNER", "ADMIN", "EDITOR"];
 const MANAGERS: PodcastMemberRole[] = ["OWNER", "ADMIN"];
@@ -36,7 +37,21 @@ export class CreatorManageService {
     const episode = await prisma.episode.findUnique({
       where: { id: episodeId },
       include: {
-        podcast: { select: { id: true, name: true, slug: true, cover: true, status: true, countryId: true } },
+        podcast: {
+          select: {
+            id: true,
+            name: true,
+            slug: true,
+            cover: true,
+            status: true,
+            countryId: true,
+            primaryLanguageCode: true,
+            primaryLanguage: true,
+            secondaryLanguages: { include: { language: true } },
+          },
+        },
+        language: true,
+        secondaryLanguages: { include: { language: true } },
         season: true,
         mediaSources: { include: { mediaAsset: { select: { id: true, status: true, sizeBytes: true, durationSeconds: true } } }, orderBy: { createdAt: "asc" } },
         people: { include: { person: true } },
@@ -47,13 +62,13 @@ export class CreatorManageService {
     if (!episode) throw new Error("EPISODE_NOT_FOUND");
     await assertMember(userId, episode.podcastId, ANY);
     // BigInt non sérialisable en JSON
-    return {
+    return formatEpisodeLanguages({
       ...episode,
       mediaSources: episode.mediaSources.map((m) => ({
         ...m,
         mediaAsset: m.mediaAsset ? { ...m.mediaAsset, sizeBytes: Number(m.mediaAsset.sizeBytes) } : null,
       })),
-    };
+    });
   }
 
   static async updateEpisode(
@@ -61,12 +76,21 @@ export class CreatorManageService {
     episodeId: string,
     data: {
       title?: string;
+      summary?: string | null;
       description?: string;
       cover?: string | null;
       seasonId?: string | null;
       seasonNumber?: number | null;
       episodeNumber?: number | null;
-      languageCode?: string;
+      episodeType?: any;
+      explicit?: boolean;
+      languageCode?: string | null;
+      language?: any;
+      languageId?: string | null;
+      languageCodes?: string[];
+      languages?: any[];
+      secondaryLanguageCodes?: string[];
+      secondaryLanguages?: any[];
       topicIds?: string[];
       people?: Array<{ personId: string; role?: any }>;
     }
@@ -79,10 +103,33 @@ export class CreatorManageService {
       if (!season || season.podcastId !== episode.podcastId) throw new Error("SEASON_NOT_FOUND");
     }
 
-    const { topicIds, people, seasonNumber, ...scalar } = data;
-    if (seasonNumber !== undefined && scalar.seasonId === undefined) {
+    const langMutation = await resolveLanguageMutation(data, {
+      currentPrimary: episode.languageCode,
+      allowNullPrimary: true,
+    });
+
+    const {
+      topicIds,
+      people,
+      seasonNumber,
+      languageCode: _lc,
+      language: _l,
+      languageId: _lid,
+      languageCodes: _lcs,
+      languages: _ls,
+      secondaryLanguageCodes: _slcs,
+      secondaryLanguages: _sls,
+      ...scalar
+    } = data;
+
+    const updateScalar: Record<string, any> = { ...scalar };
+    if (langMutation) {
+      updateScalar.languageCode = langMutation.primaryCode;
+    }
+
+    if (seasonNumber !== undefined && updateScalar.seasonId === undefined) {
       if (seasonNumber === null) {
-        scalar.seasonId = null;
+        updateScalar.seasonId = null;
       } else {
         const sNum = Number(seasonNumber);
         if (Number.isInteger(sNum) && sNum > 0) {
@@ -91,12 +138,27 @@ export class CreatorManageService {
             update: {},
             create: { podcastId: episode.podcastId, number: sNum, title: `Saison ${sNum}` },
           });
-          scalar.seasonId = season.id;
+          updateScalar.seasonId = season.id;
         }
       }
     }
 
-    return prisma.$transaction(async (tx) => {
+    const updated = await prisma.$transaction(async (tx) => {
+      if (langMutation) {
+        if (langMutation.secondaryCodes !== undefined) {
+          await tx.episodeLanguage.deleteMany({ where: { episodeId } });
+          if (langMutation.secondaryCodes.length > 0) {
+            await tx.episodeLanguage.createMany({
+              data: langMutation.secondaryCodes.map((languageCode) => ({ episodeId, languageCode })),
+              skipDuplicates: true,
+            });
+          }
+        } else if (langMutation.removePrimaryFromSecondary && langMutation.primaryCode) {
+          await tx.episodeLanguage.deleteMany({
+            where: { episodeId, languageCode: langMutation.primaryCode },
+          });
+        }
+      }
       if (topicIds) {
         await tx.episodeTopic.deleteMany({ where: { episodeId } });
         await tx.episodeTopic.createMany({ data: topicIds.map((topicId) => ({ episodeId, topicId })), skipDuplicates: true });
@@ -109,8 +171,20 @@ export class CreatorManageService {
         });
       }
       // Le slug reste stable : renommer un épisode ne casse pas les liens déjà partagés.
-      return tx.episode.update({ where: { id: episodeId }, data: { ...scalar, isManuallyEdited: true } });
+      return tx.episode.update({
+        where: { id: episodeId },
+        data: { ...updateScalar, isManuallyEdited: true },
+        include: {
+          language: true,
+          secondaryLanguages: { include: { language: true } },
+          season: true,
+          people: { include: { person: true } },
+          topics: { include: { topic: true } },
+        },
+      });
     });
+
+    return formatEpisodeLanguages(updated);
   }
 
   /** Dépublie : l'épisode redevient un brouillon (et toute programmation est annulée). */
@@ -185,6 +259,112 @@ export class CreatorManageService {
       prisma.mediaSource.update({ where: { id: sourceId }, data: { [field]: true } }),
     ]);
     return { id: sourceId };
+  }
+
+  /**
+   * Secours manuel Studio : attache ou remplace la vidéo YouTube d'un épisode existant
+   * sans jamais altérer sa source audio.
+   */
+  static async setYoutube(
+    userId: string,
+    episodeId: string,
+    data: { url: string; durationSeconds?: number }
+  ) {
+    const episode = await loadEpisode(episodeId);
+    await assertMember(userId, episode.podcastId, WRITERS);
+
+    const resolved = MediaResolverService.resolveUrl(data.url, "VIDEO");
+    if (resolved.provider !== "YOUTUBE" || !resolved.externalId) {
+      throw new Error("INVALID_YOUTUBE_URL");
+    }
+
+    const videoId = resolved.externalId;
+    const watchUrl = `https://www.youtube.com/watch?v=${videoId}`;
+    const embedUrl = `https://www.youtube-nocookie.com/embed/${videoId}`;
+    let thumbnail: string | null = `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
+    let status: "ACTIVE" | "EMBED_BLOCKED" = "ACTIVE";
+    let lastError: string | null = null;
+
+    try {
+      const ctrl = new AbortController();
+      const t = setTimeout(() => ctrl.abort(), 8000);
+      try {
+        const res = await fetch(`https://www.youtube.com/oembed?url=${encodeURIComponent(watchUrl)}&format=json`, {
+          signal: ctrl.signal,
+        });
+        if (res.status === 401 || res.status === 403) {
+          status = "EMBED_BLOCKED";
+          lastError = "Le propriétaire de la vidéo n'autorise pas sa lecture sur d'autres sites.";
+        } else if (res.ok) {
+          const j: any = await res.json();
+          if (j?.thumbnail_url) thumbnail = j.thumbnail_url;
+        }
+      } finally {
+        clearTimeout(t);
+      }
+    } catch {
+      // Vérification oEmbed non bloquante
+    }
+
+    await prisma.$transaction(async (tx) => {
+      await tx.mediaSource.updateMany({
+        where: { episodeId: episode.id, type: "VIDEO", isPrimaryVideo: true },
+        data: { isPrimaryVideo: false },
+      });
+      await tx.mediaSource.deleteMany({
+        where: { episodeId: episode.id, type: "VIDEO", provider: "YOUTUBE" },
+      });
+      await tx.mediaSource.create({
+        data: {
+          episodeId: episode.id,
+          type: "VIDEO",
+          sourceType: "EXTERNAL",
+          provider: "YOUTUBE",
+          playbackMode: "EMBED",
+          externalId: videoId,
+          externalUrl: watchUrl,
+          embedUrl,
+          durationSeconds: data.durationSeconds ? Math.round(Number(data.durationSeconds)) : null,
+          isPrimaryVideo: true,
+          isPrimaryAudio: false,
+          status,
+          lastError,
+          lastCheckedAt: new Date(),
+        },
+      });
+      if (!episode.cover && thumbnail) {
+        await tx.episode.update({
+          where: { id: episode.id },
+          data: { cover: thumbnail },
+        });
+      }
+    });
+
+    return this.getEpisode(userId, episode.id);
+  }
+
+  /**
+   * Retire la source YouTube d'un épisode Studio (en conservant la source audio).
+   */
+  static async removeYoutube(userId: string, episodeId: string) {
+    const episode = await loadEpisode(episodeId);
+    await assertMember(userId, episode.podcastId, WRITERS);
+
+    if (["PUBLISHED", "SCHEDULED"].includes(episode.status)) {
+      const remaining = await prisma.mediaSource.count({
+        where: {
+          episodeId: episode.id,
+          NOT: { type: "VIDEO", provider: "YOUTUBE" },
+        },
+      });
+      if (remaining === 0) throw new Error("EPISODE_NEEDS_MEDIA");
+    }
+
+    await prisma.mediaSource.deleteMany({
+      where: { episodeId: episode.id, type: "VIDEO", provider: "YOUTUBE" },
+    });
+
+    return this.getEpisode(userId, episode.id);
   }
 
   /**

@@ -4,6 +4,13 @@ import { MediaResolverService } from "../creator/media-resolver.service.js";
 import { AuditService } from "../../services/audit.service.js";
 import { PodcastOwnershipStatus, CreationSource, PodcastStatus, MediaSourceType } from "@prisma/client";
 import { AdminEpisodeService } from "./admin-episode.service.js";
+import {
+  buildEpisodeLanguageWhere,
+  buildPodcastLanguageWhere,
+  formatEpisodeLanguages,
+  formatPodcastLanguages,
+  resolveLanguageMutation,
+} from "../../utils/language.js";
 
 export class AdminCatalogService {
   static async getCatalog(filters: {
@@ -22,8 +29,10 @@ export class AdminCatalogService {
     const skip = (page - 1) * limit;
 
     const where: any = {};
+    const andConditions: any[] = [];
     if (filters.countryId) where.countryId = filters.countryId;
-    if (filters.languageCode) where.primaryLanguageCode = filters.languageCode;
+    const langWhere = buildPodcastLanguageWhere(filters.languageCode);
+    if (langWhere) andConditions.push(langWhere);
     if (filters.status) where.status = filters.status;
     if (filters.ownershipStatus) where.ownershipStatus = filters.ownershipStatus;
     if (filters.creationSource) where.creationSource = filters.creationSource;
@@ -32,15 +41,18 @@ export class AdminCatalogService {
     }
     if (filters.search) {
       const cleanSearch = filters.search.normalize("NFD").replace(/[\u0300-\u036f]/g, "");
-        const slugSearch = cleanSearch.toLowerCase().replace(/['’\s]+/g, '-');
-        where.OR = [
+      const slugSearch = cleanSearch.toLowerCase().replace(/['’\s]+/g, "-");
+      andConditions.push({
+        OR: [
           { name: { contains: filters.search, mode: "insensitive" } },
           { name: { contains: cleanSearch, mode: "insensitive" } },
           { slug: { contains: slugSearch, mode: "insensitive" } },
-          { slug: { contains: cleanSearch.replace(/[^a-zA-Z0-9]/g, ''), mode: "insensitive" } },
+          { slug: { contains: cleanSearch.replace(/[^a-zA-Z0-9]/g, ""), mode: "insensitive" } },
           { description: { contains: filters.search, mode: "insensitive" } },
-        ];
+        ],
+      });
     }
+    if (andConditions.length > 0) where.AND = andConditions;
 
     const [items, total] = await Promise.all([
       prisma.podcast.findMany({
@@ -51,6 +63,7 @@ export class AdminCatalogService {
         include: {
           country: true,
           primaryLanguage: true,
+          secondaryLanguages: { include: { language: true } },
           categories: { include: { category: true } },
           rssFeed: true,
           _count: { select: { episodes: true } },
@@ -60,7 +73,7 @@ export class AdminCatalogService {
     ]);
 
     return {
-      items,
+      items: items.map((item) => formatPodcastLanguages(item)),
       pagination: {
         page,
         limit,
@@ -71,36 +84,62 @@ export class AdminCatalogService {
   }
 
   static async getPodcastById(idOrSlug: string) {
-    return prisma.podcast.findFirst({
+    const podcast = await prisma.podcast.findFirst({
       where: { OR: [{ id: idOrSlug }, { slug: idOrSlug }] },
       include: {
         country: true,
         organization: true,
         primaryLanguage: true,
+        secondaryLanguages: { include: { language: true } },
         categories: { include: { category: true } },
         rssFeed: true,
         permanentPersons: { include: { person: true } },
         _count: { select: { episodes: true, followers: true, claims: true } },
       },
     });
+    return podcast ? formatPodcastLanguages(podcast) : null;
   }
 
   static async getEpisodeById(idOrSlug: string) {
-    return prisma.episode.findFirst({
+    const episode = await prisma.episode.findFirst({
       where: { OR: [{ id: idOrSlug }, { slug: idOrSlug }] },
       include: {
-        podcast: { select: { id: true, name: true, slug: true, cover: true } },
+        podcast: {
+          select: {
+            id: true,
+            name: true,
+            slug: true,
+            cover: true,
+            primaryLanguageCode: true,
+            primaryLanguage: true,
+            secondaryLanguages: { include: { language: true } },
+          },
+        },
+        language: true,
+        secondaryLanguages: { include: { language: true } },
         mediaSources: true,
         transcripts: true,
-        chapters: { orderBy: { startTimeMs: 'asc' } }
-      }
+        chapters: { orderBy: { startTimeMs: "asc" } },
+      },
     });
+    return episode ? formatEpisodeLanguages(episode) : null;
   }
 
   static async createAdminEpisode(adminId: string, idOrSlug: string, data: any) {
-    const podcast = await prisma.podcast.findFirst({ where: { OR: [{ id: idOrSlug }, { slug: idOrSlug }] } });
+    const podcast = await prisma.podcast.findFirst({
+      where: { OR: [{ id: idOrSlug }, { slug: idOrSlug }] },
+      include: { secondaryLanguages: true },
+    });
     if (!podcast) throw new Error("Podcast introuvable");
     const slug = (data.title || "episode").toLowerCase().replace(/[^a-z0-9]+/g, "-") + "-" + Math.random().toString(36).substr(2, 5);
+
+    const langMutation = await resolveLanguageMutation(data, {
+      allowNullPrimary: true,
+    });
+    const resolvedPrimaryLang = langMutation ? langMutation.primaryCode : podcast.primaryLanguageCode;
+    const resolvedSecondaryLangs = langMutation
+      ? (langMutation.secondaryCodes ?? [])
+      : podcast.secondaryLanguages.map((l) => l.languageCode).filter((c) => c !== resolvedPrimaryLang);
 
     let mediaSourceData = undefined;
     if (data.url) {
@@ -117,14 +156,14 @@ export class AdminCatalogService {
             externalId: resolved.externalId,
             isPrimaryVideo: resolved.type === "VIDEO",
             isPrimaryAudio: resolved.type === "AUDIO",
-          }]
+          }],
         };
       } catch (e) {
         // Ignorer si URL invalide
       }
     }
 
-    return prisma.episode.create({
+    const created = await prisma.episode.create({
       data: {
         podcastId: podcast.id,
         title: data.title,
@@ -132,9 +171,18 @@ export class AdminCatalogService {
         description: data.description || "",
         status: data.status || "DRAFT",
         creationSource: "ADMIN",
-        ...(mediaSourceData ? { mediaSources: mediaSourceData } : {})
-      }
+        languageCode: resolvedPrimaryLang,
+        ...(resolvedSecondaryLangs.length > 0
+          ? { secondaryLanguages: { create: resolvedSecondaryLangs.map((languageCode) => ({ languageCode })) } }
+          : {}),
+        ...(mediaSourceData ? { mediaSources: mediaSourceData } : {}),
+      },
+      include: {
+        language: true,
+        secondaryLanguages: { include: { language: true } },
+      },
     });
+    return formatEpisodeLanguages(created);
   }
 
   static async listAllEpisodes(
@@ -143,21 +191,29 @@ export class AdminCatalogService {
     search = "",
     status = "",
     sortBy = "newest",
-    podcastId = ""
+    podcastId = "",
+    languageCode = ""
   ) {
     const cleanSearch = search ? search.normalize("NFD").replace(/[\u0300-\u036f]/g, "") : "";
     const slugSearch = cleanSearch.toLowerCase().replace(/['’\s]+/g, "-");
 
     const where: any = {};
+    const andConditions: any[] = [];
 
     if (search && search.trim()) {
-      where.OR = [
-        { title: { contains: search.trim(), mode: "insensitive" as const } },
-        { slug: { contains: slugSearch, mode: "insensitive" as const } },
-        { podcast: { name: { contains: search.trim(), mode: "insensitive" as const } } },
-        { podcast: { slug: { contains: slugSearch, mode: "insensitive" as const } } },
-      ];
+      andConditions.push({
+        OR: [
+          { title: { contains: search.trim(), mode: "insensitive" as const } },
+          { slug: { contains: slugSearch, mode: "insensitive" as const } },
+          { podcast: { name: { contains: search.trim(), mode: "insensitive" as const } } },
+          { podcast: { slug: { contains: slugSearch, mode: "insensitive" as const } } },
+        ],
+      });
     }
+
+    const langWhere = buildEpisodeLanguageWhere(languageCode);
+    if (langWhere) andConditions.push(langWhere);
+    if (andConditions.length > 0) where.AND = andConditions;
 
     if (status && status.trim()) {
       where.status = status.trim();
@@ -197,7 +253,9 @@ export class AdminCatalogService {
         skip,
         take,
         include: {
-          podcast: { select: { id: true, name: true, slug: true, cover: true } },
+          podcast: { select: { id: true, name: true, slug: true, cover: true, primaryLanguageCode: true } },
+          language: true,
+          secondaryLanguages: { include: { language: true } },
           _count: { select: { histories: true, savedBy: true } },
         },
       }),
@@ -254,7 +312,7 @@ export class AdminCatalogService {
       const sessionPlays = sessionMap.get(ep.id) || 0;
       const historyPlays = ep._count?.histories || 0;
       const totalPlays = Math.max(dailyPlays, sessionPlays, historyPlays);
-      return {
+      return formatEpisodeLanguages({
         ...ep,
         plays: totalPlays,
         _count: {
@@ -262,7 +320,7 @@ export class AdminCatalogService {
           plays: totalPlays,
           histories: totalPlays,
         },
-      };
+      });
     });
 
     return { data: enrichedData, total, counts, podcasts };
@@ -271,13 +329,16 @@ export class AdminCatalogService {
   static async listEpisodes(idOrSlug: string) {
     const podcast = await prisma.podcast.findFirst({ where: { OR: [{ id: idOrSlug }, { slug: idOrSlug }] } });
     if (!podcast) return [];
-    return prisma.episode.findMany({
+    const episodes = await prisma.episode.findMany({
       where: { podcastId: podcast.id },
       orderBy: { createdAt: "desc" },
       include: {
+        language: true,
+        secondaryLanguages: { include: { language: true } },
         mediaSources: true,
-      }
+      },
     });
+    return episodes.map((ep) => formatEpisodeLanguages(ep));
   }
 
   static async updateAdminEpisode(adminId: string, idOrSlug: string, data: any) {
@@ -287,9 +348,19 @@ export class AdminCatalogService {
     const updateData: any = {};
     if (data.title !== undefined) updateData.title = data.title;
     if (data.slug !== undefined) updateData.slug = data.slug;
+    if (data.summary !== undefined) updateData.summary = data.summary || null;
     if (data.description !== undefined) updateData.description = data.description;
     if (data.cover !== undefined) updateData.cover = data.cover;
     if (data.episodeNumber !== undefined) updateData.episodeNumber = data.episodeNumber ? Number(data.episodeNumber) : null;
+    if (data.explicit !== undefined) updateData.explicit = Boolean(data.explicit);
+
+    const langMutation = await resolveLanguageMutation(data, {
+      currentPrimary: episode.languageCode,
+      allowNullPrimary: true,
+    });
+    if (langMutation) {
+      updateData.languageCode = langMutation.primaryCode;
+    }
 
     // Transition vers PUBLISHED : délègue au service unifié avec validation de la checklist
     if (data.status === "PUBLISHED" && episode.status !== "PUBLISHED") {
@@ -302,10 +373,29 @@ export class AdminCatalogService {
       }).catch(() => {});
     }
 
-    if (Object.keys(updateData).length > 0) {
-      await prisma.episode.update({
-        where: { id: episode.id },
-        data: updateData,
+    if (Object.keys(updateData).length > 0 || langMutation) {
+      await prisma.$transaction(async (tx) => {
+        if (Object.keys(updateData).length > 0) {
+          await tx.episode.update({
+            where: { id: episode.id },
+            data: updateData,
+          });
+        }
+        if (langMutation) {
+          if (langMutation.secondaryCodes !== undefined) {
+            await tx.episodeLanguage.deleteMany({ where: { episodeId: episode.id } });
+            if (langMutation.secondaryCodes.length > 0) {
+              await tx.episodeLanguage.createMany({
+                data: langMutation.secondaryCodes.map((languageCode) => ({ episodeId: episode.id, languageCode })),
+                skipDuplicates: true,
+              });
+            }
+          } else if (langMutation.removePrimaryFromSecondary && langMutation.primaryCode) {
+            await tx.episodeLanguage.deleteMany({
+              where: { episodeId: episode.id, languageCode: langMutation.primaryCode },
+            });
+          }
+        }
       });
     }
 
@@ -322,6 +412,13 @@ export class AdminCatalogService {
       banner?: string;
       countryId?: string;
       primaryLanguageCode?: string;
+      languageCode?: string;
+      language?: any;
+      languageId?: string;
+      languageCodes?: string[];
+      languages?: any[];
+      secondaryLanguageCodes?: string[];
+      secondaryLanguages?: any[];
       city?: string;
       website?: string;
       organizationId?: string;
@@ -339,6 +436,13 @@ export class AdminCatalogService {
       slug = `${slugBase}-${count}`;
     }
 
+    const langMutation = await resolveLanguageMutation(data, {
+      allowNullPrimary: false,
+      fallbackPrimary: "fr",
+    });
+    const primaryLanguageCode = langMutation?.primaryCode || "fr";
+    const secondaryLanguageCodes = langMutation?.secondaryCodes ?? [];
+
     const podcast = await prisma.podcast.create({
       data: {
         name: data.name,
@@ -348,7 +452,7 @@ export class AdminCatalogService {
         cover: data.cover,
         banner: data.banner,
         countryId: data.countryId || "ML",
-        primaryLanguageCode: data.primaryLanguageCode || "fr",
+        primaryLanguageCode,
         city: data.city,
         website: data.website,
         organizationId: data.organizationId,
@@ -357,6 +461,9 @@ export class AdminCatalogService {
         creationSource: CreationSource.ADMIN,
         managedByBamakoPodcast: true,
         qualityScore: 85,
+        ...(secondaryLanguageCodes.length > 0
+          ? { secondaryLanguages: { create: secondaryLanguageCodes.map((languageCode) => ({ languageCode })) } }
+          : {}),
         ...(data.categoryIds
           ? { categories: { create: data.categoryIds.map((categoryId) => ({ categoryId })) } }
           : {}),
@@ -364,7 +471,11 @@ export class AdminCatalogService {
           ? { topics: { create: data.topicIds.map((topicId) => ({ topicId })) } }
           : {}),
       },
-      include: { country: true, primaryLanguage: true },
+      include: {
+        country: true,
+        primaryLanguage: true,
+        secondaryLanguages: { include: { language: true } },
+      },
     });
 
     await AuditService.logAction({
@@ -375,7 +486,7 @@ export class AdminCatalogService {
       newState: podcast,
     });
 
-    return podcast;
+    return formatPodcastLanguages(podcast);
   }
 
   static async updateAdminPodcast(adminUserId: string, idOrSlug: string, data: any) {
@@ -387,8 +498,9 @@ export class AdminCatalogService {
     if (data.description !== undefined) updateData.description = data.description;
     if (data.shortDescription !== undefined) updateData.shortDescription = data.shortDescription;
     if (data.cover !== undefined) updateData.cover = data.cover;
+    if (data.banner !== undefined) updateData.banner = data.banner;
     if (data.countryId !== undefined) updateData.countryId = data.countryId;
-    if (data.primaryLanguageCode !== undefined) updateData.primaryLanguageCode = data.primaryLanguageCode;
+    if (data.city !== undefined) updateData.city = data.city;
     if (data.website !== undefined) updateData.website = data.website;
     if (data.status !== undefined) updateData.status = data.status;
     if (data.organizationId !== undefined) updateData.organizationId = data.organizationId || null;
@@ -397,19 +509,52 @@ export class AdminCatalogService {
     if (data.isOfficial !== undefined) updateData.isOfficial = data.isOfficial;
     if (data.redirectUrl !== undefined) updateData.redirectUrl = data.redirectUrl || null;
 
-    const updated = await prisma.podcast.update({
-      where: { id: podcast.id },
-      data: updateData,
+    const langMutation = await resolveLanguageMutation(data, {
+      currentPrimary: podcast.primaryLanguageCode,
+      allowNullPrimary: false,
     });
-
-    if (data.categoryIds !== undefined && Array.isArray(data.categoryIds)) {
-      await prisma.podcastCategory.deleteMany({ where: { podcastId: podcast.id } });
-      if (data.categoryIds.length > 0) {
-        await prisma.podcastCategory.createMany({
-          data: data.categoryIds.map((catId: string) => ({ podcastId: podcast.id, categoryId: catId })),
-        });
-      }
+    if (langMutation?.primaryCode) {
+      updateData.primaryLanguageCode = langMutation.primaryCode;
     }
+
+    const updated = await prisma.$transaction(async (tx) => {
+      if (langMutation) {
+        if (langMutation.secondaryCodes !== undefined) {
+          await tx.podcastLanguage.deleteMany({ where: { podcastId: podcast.id } });
+          if (langMutation.secondaryCodes.length > 0) {
+            await tx.podcastLanguage.createMany({
+              data: langMutation.secondaryCodes.map((languageCode) => ({ podcastId: podcast.id, languageCode })),
+              skipDuplicates: true,
+            });
+          }
+        } else if (langMutation.removePrimaryFromSecondary && langMutation.primaryCode) {
+          await tx.podcastLanguage.deleteMany({
+            where: { podcastId: podcast.id, languageCode: langMutation.primaryCode },
+          });
+        }
+      }
+
+      if (data.categoryIds !== undefined && Array.isArray(data.categoryIds)) {
+        await tx.podcastCategory.deleteMany({ where: { podcastId: podcast.id } });
+        if (data.categoryIds.length > 0) {
+          await tx.podcastCategory.createMany({
+            data: data.categoryIds.map((catId: string) => ({ podcastId: podcast.id, categoryId: catId })),
+            skipDuplicates: true,
+          });
+        }
+      }
+
+      return tx.podcast.update({
+        where: { id: podcast.id },
+        data: updateData,
+        include: {
+          country: true,
+          primaryLanguage: true,
+          secondaryLanguages: { include: { language: true } },
+          categories: { include: { category: true } },
+        },
+      });
+    });
 
     await AuditService.logAction({
       actorId: adminUserId,
@@ -420,7 +565,7 @@ export class AdminCatalogService {
       newState: updated,
     });
 
-    return updated;
+    return formatPodcastLanguages(updated);
   }
 
   static async deleteAdminPodcast(adminUserId: string, idOrSlug: string) {
@@ -442,7 +587,7 @@ export class AdminCatalogService {
 
   static async addFromUrlPreview(url: string) {
     const resolved = MediaResolverService.resolveUrl(url);
-    
+
     let suggestedName = `Podcast ${resolved.provider}`;
     let suggestedCover = "https://bamakopodcast.studio/images/image1.jpg";
     let suggestedDescription = `Contenu pré-rempli depuis ${resolved.provider}.`;

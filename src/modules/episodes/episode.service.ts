@@ -1,4 +1,5 @@
 import { prisma } from "../../config/prisma.js";
+import { buildEpisodeLanguageWhere, formatEpisodeLanguages } from "../../utils/language.js";
 
 export class EpisodeService {
   static async getEpisodeBySlug(podcastSlug: string, episodeSlug: string) {
@@ -16,9 +17,12 @@ export class EpisodeService {
           include: {
             country: true,
             primaryLanguage: true,
+            secondaryLanguages: { include: { language: true } },
             organization: true,
           },
         },
+        language: true,
+        secondaryLanguages: { include: { language: true } },
         season: true,
         mediaSources: {
           // Seule l'info utile au lecteur : jamais le bucket ni la clé de stockage.
@@ -48,11 +52,11 @@ export class EpisodeService {
       },
     });
 
-    return episode;
+    return episode ? formatEpisodeLanguages(episode) : null;
   }
 
   static async getRecentEpisodes(limit = 20, offset = 0) {
-    const [total, episodes] = await Promise.all([
+    const [total, rawEpisodes] = await Promise.all([
       prisma.episode.count({ where: { status: "PUBLISHED", podcast: { status: "PUBLISHED" } } }),
       prisma.episode.findMany({
         where: { status: "PUBLISHED", podcast: { status: "PUBLISHED" } },
@@ -63,8 +67,12 @@ export class EpisodeService {
           podcast: {
             include: {
               country: true,
+              primaryLanguage: true,
+              secondaryLanguages: { include: { language: true } },
             },
           },
+          language: true,
+          secondaryLanguages: { include: { language: true } },
           season: true,
           mediaSources: true,
           people: {
@@ -76,7 +84,7 @@ export class EpisodeService {
       }),
     ]);
 
-    return { episodes, total, limit, offset };
+    return { episodes: rawEpisodes.map((ep) => formatEpisodeLanguages(ep)), total, limit, offset };
   }
 
   static async getCatalogEpisodes(params: {
@@ -123,11 +131,9 @@ export class EpisodeService {
       };
     }
 
-    if (languageCode) {
-      where.OR = [
-        { languageCode },
-        { podcast: { primaryLanguageCode: languageCode } },
-      ];
+    const langWhere = buildEpisodeLanguageWhere(languageCode);
+    if (langWhere) {
+      where.OR = langWhere.OR;
     }
 
     if (mediaType && mediaType !== "ALL") {
@@ -182,6 +188,7 @@ export class EpisodeService {
             include: {
               country: true,
               primaryLanguage: true,
+              secondaryLanguages: { include: { language: true } },
               categories: {
                 include: {
                   category: true,
@@ -189,6 +196,8 @@ export class EpisodeService {
               },
             },
           },
+          language: true,
+          secondaryLanguages: { include: { language: true } },
           season: true,
           mediaSources: true,
           people: {
@@ -216,14 +225,14 @@ export class EpisodeService {
         mediaSources.find((s) => s.type === "VIDEO") ||
         null;
 
-      return {
+      return formatEpisodeLanguages({
         ...ep,
         audioAvailable,
         videoAvailable,
         defaultMode: audioAvailable ? "AUDIO" : "VIDEO",
         primaryAudioSource,
         primaryVideoSource,
-      };
+      });
     });
 
     // Diversification éditoriale / anti-clustering : évite d'afficher consécutivement

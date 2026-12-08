@@ -1,5 +1,6 @@
 import { prisma } from "../../config/prisma.js";
 import { formatEpisodeWithMediaFlags } from "../../utils/episode.js";
+import { buildPodcastLanguageWhere, formatEpisodeLanguages, formatPodcastLanguages } from "../../utils/language.js";
 
 export class PodcastService {
   static async getPodcasts(params: {
@@ -34,11 +35,9 @@ export class PodcastService {
       where.countryId = countryId;
     }
 
-    if (languageCode) {
-      where.OR = [
-        { primaryLanguageCode: languageCode },
-        { secondaryLanguages: { some: { languageCode } } },
-      ];
+    const langWhere = buildPodcastLanguageWhere(languageCode);
+    if (langWhere) {
+      where.OR = langWhere.OR;
     }
 
     if (categorySlug) {
@@ -93,6 +92,11 @@ export class PodcastService {
         include: {
           country: true,
           primaryLanguage: true,
+          secondaryLanguages: {
+            include: {
+              language: true,
+            },
+          },
           categories: {
             include: {
               category: true,
@@ -113,6 +117,8 @@ export class PodcastService {
             orderBy: { publishedAt: "desc" },
             take: 1,
             include: {
+              language: true,
+              secondaryLanguages: { include: { language: true } },
               mediaSources: true,
             },
           },
@@ -132,10 +138,12 @@ export class PodcastService {
       nextCursor = podcasts[podcasts.length - 1]?.id || null;
     }
 
-    const formattedPodcasts = podcasts.map((p) => ({
-      ...p,
-      episodes: (p.episodes || []).map(formatEpisodeWithMediaFlags),
-    }));
+    const formattedPodcasts = podcasts.map((p) =>
+      formatPodcastLanguages({
+        ...p,
+        episodes: (p.episodes || []).map((ep) => formatEpisodeLanguages(formatEpisodeWithMediaFlags(ep))),
+      })
+    );
 
     return {
       data: formattedPodcasts,
@@ -192,6 +200,8 @@ export class PodcastService {
           orderBy: [{ publishedAt: direction }, { id: direction }],
           ...(episodeLimit ? { take: episodeLimit + 1, skip: episodeOffset } : {}),
           include: {
+            language: true,
+            secondaryLanguages: { include: { language: true } },
             mediaSources: true,
             people: {
               include: {
@@ -211,12 +221,14 @@ export class PodcastService {
 
     const similarPodcasts = await this.getSimilarPodcasts(podcast.id);
 
-    return {
+    return formatPodcastLanguages({
       ...podcast,
-      episodes: (episodeLimit ? podcast.episodes.slice(0, episodeLimit) : podcast.episodes).map(formatEpisodeWithMediaFlags),
+      episodes: (episodeLimit ? podcast.episodes.slice(0, episodeLimit) : podcast.episodes).map((ep) =>
+        formatEpisodeLanguages(formatEpisodeWithMediaFlags(ep))
+      ),
       ...(episodeLimit ? { episodesPage: { hasMore: podcast.episodes.length > episodeLimit, nextOffset: episodeOffset + Math.min(episodeLimit, podcast.episodes.length) } } : {}),
       similarPodcasts,
-    };
+    });
   }
 
   /**
@@ -249,6 +261,7 @@ export class PodcastService {
       include: {
         country: true,
         primaryLanguage: true,
+        secondaryLanguages: { include: { language: true } },
         categories: { include: { category: true } },
         _count: { select: { episodes: { where: { status: "PUBLISHED" } }, followers: true } },
       },
@@ -268,6 +281,7 @@ export class PodcastService {
         include: {
           country: true,
           primaryLanguage: true,
+          secondaryLanguages: { include: { language: true } },
           categories: { include: { category: true } },
           _count: { select: { episodes: { where: { status: "PUBLISHED" } }, followers: true } },
         },
@@ -275,6 +289,6 @@ export class PodcastService {
       similar = [...similar, ...fallback];
     }
 
-    return similar;
+    return similar.map((p) => formatPodcastLanguages(p));
   }
 }

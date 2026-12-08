@@ -260,6 +260,8 @@ router.delete("/admin/episodes/:id", authenticateToken, requirePermission("catal
 router.delete("/admin/episodes/:id/audio", authenticateToken, requirePermission("catalog.edit"), AdminEpisodeController.removeAudio);
 router.post("/admin/media/youtube/preview", authenticateToken, requirePermission("catalog.view"), AdminEpisodeController.previewYoutube);
 router.post("/admin/episodes/:id/youtube", authenticateToken, requirePermission("catalog.edit"), AdminEpisodeController.setYoutube);
+router.put("/admin/episodes/:id/youtube", authenticateToken, requirePermission("catalog.edit"), AdminEpisodeController.setYoutube);
+router.patch("/admin/episodes/:id/youtube", authenticateToken, requirePermission("catalog.edit"), AdminEpisodeController.setYoutube);
 router.post("/admin/episodes/:id/youtube/check", authenticateToken, requirePermission("catalog.edit"), AdminEpisodeController.reportYoutubeCheck);
 router.delete("/admin/episodes/:id/youtube", authenticateToken, requirePermission("catalog.edit"), AdminEpisodeController.removeYoutube);
 router.post("/admin/episodes/bulk-publish", authenticateToken, requirePermission("catalog.edit"), AdminEpisodeController.bulkPublish);
@@ -291,6 +293,7 @@ router.post("/admin/collections/:id/items/reorder", authenticateToken, requirePe
 router.put("/admin/episodes/:id", authenticateToken, requirePermission("catalog.edit"), AdminController.updateEpisode);
 router.post("/admin/podcasts", authenticateToken, requirePermission("catalog.create"), AdminController.createPodcast);
 router.put("/admin/podcasts/:id", authenticateToken, requirePermission("catalog.edit"), AdminController.updatePodcast);
+router.patch("/admin/podcasts/:id", authenticateToken, requirePermission("catalog.edit"), AdminController.updatePodcast);
 router.delete("/admin/podcasts/:id", authenticateToken, requirePermission("catalog.delete"), AdminController.deletePodcast);
 router.post("/admin/podcasts/from-url", authenticateToken, requirePermission("catalog.create"), AdminController.addFromUrlPreview);
 router.post("/admin/podcasts/detect-duplicates", authenticateToken, requirePermission("catalog.view"), AdminController.detectDuplicates);
@@ -321,6 +324,7 @@ router.get("/admin/youtube/imports", authenticateToken, requirePermission("catal
 router.post("/admin/youtube/imports", authenticateToken, (req,res,next)=>requirePermission(req.body.existingPodcastId?"catalog.edit":"catalog.create")(req,res,next), AdminYouTubeController.createImport);
 router.get("/admin/podcasts/:podcastId/youtube/videos", authenticateToken, requirePermission("catalog.view"), AdminYouTubeController.listVideos);
 router.get("/admin/podcasts/:podcastId/youtube", authenticateToken, requirePermission("catalog.view"), AdminYouTubeController.getChannelStatus);
+router.post("/admin/podcasts/:podcastId/youtube/connect", authenticateToken, requirePermission("catalog.edit"), AdminYouTubeController.connectChannel);
 router.post("/admin/podcasts/:podcastId/youtube/sync", authenticateToken, requirePermission("catalog.edit"), AdminYouTubeController.syncChannelNow);
 router.patch("/admin/podcasts/:podcastId/youtube/settings", authenticateToken, requirePermission("catalog.edit"), AdminYouTubeController.updateSettings);
 router.post("/admin/podcasts/:podcastId/youtube/publish-drafts", authenticateToken, requirePermission("catalog.edit"), AdminYouTubeController.publishDrafts);
@@ -456,6 +460,7 @@ router.get("/creator/podcasts", authenticateToken, CreatorController.listPodcast
 router.post("/creator/podcasts", authenticateToken, CreatorController.createPodcast);
 router.get("/creator/podcasts/:id", authenticateToken, CreatorController.getPodcastById);
 router.patch("/creator/podcasts/:id", authenticateToken, CreatorController.updatePodcast);
+router.put("/creator/podcasts/:id", authenticateToken, CreatorController.updatePodcast);
 router.delete("/creator/podcasts/:id", authenticateToken, CreatorController.archivePodcast);
 
 router.get("/creator/episodes", authenticateToken, CreatorController.listAllEpisodes);
@@ -469,12 +474,17 @@ router.get("/creator/podcasts/:id/members", authenticateToken, CreatorController
 // --- GESTION DES ÉPISODES (modifier, dépublier, programmer, archiver) ---
 router.get("/creator/episodes/:episodeId", authenticateToken, CreatorManageController.getEpisode);
 router.patch("/creator/episodes/:episodeId", authenticateToken, CreatorManageController.updateEpisode);
+router.put("/creator/episodes/:episodeId", authenticateToken, CreatorManageController.updateEpisode);
 router.post("/creator/episodes/:episodeId/unpublish", authenticateToken, CreatorManageController.unpublish);
 router.post("/creator/episodes/:episodeId/unschedule", authenticateToken, CreatorManageController.unschedule);
 router.post("/creator/episodes/:episodeId/archive", authenticateToken, CreatorManageController.archive);
 router.post("/creator/episodes/:episodeId/restore", authenticateToken, CreatorManageController.restore);
 router.delete("/creator/episodes/:episodeId/media-sources/:sourceId", authenticateToken, CreatorManageController.removeSource);
 router.post("/creator/episodes/:episodeId/media-sources/:sourceId/primary", authenticateToken, CreatorManageController.setPrimarySource);
+router.post("/creator/episodes/:episodeId/youtube", authenticateToken, CreatorManageController.setYoutube);
+router.put("/creator/episodes/:episodeId/youtube", authenticateToken, CreatorManageController.setYoutube);
+router.patch("/creator/episodes/:episodeId/youtube", authenticateToken, CreatorManageController.setYoutube);
+router.delete("/creator/episodes/:episodeId/youtube", authenticateToken, CreatorManageController.removeYoutube);
 router.post("/creator/media/preview", authenticateToken, accountLimiter(60), CreatorManageController.previewLink);
 
 // --- SAISONS ---

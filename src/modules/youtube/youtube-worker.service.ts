@@ -7,6 +7,7 @@ import { RssParserService, ParsedRssItem } from "../rss/rss-parser.service.js";
 import { slugify } from "../creator/creator-profile.service.js";
 import { NotificationService } from "../../services/notification.service.js";
 import { YouTubeChannelService, YouTubeImportSettings } from "./youtube-channel.service.js";
+import { YouTubeEpisodeMatcherService } from "./youtube-episode-matcher.service.js";
 
 export const YOUTUBE_SYNC_INTERVAL_MS = 6 * 60 * 60 * 1000; // 6 heures par défaut
 export const YOUTUBE_ERROR_BACKOFF_MS = 2 * 60 * 60 * 1000;
@@ -147,6 +148,7 @@ export class YouTubeWorkerService {
     const now = new Date();
     const settings: YouTubeImportSettings = {
       autoPublish: false,
+      autoMergeAudioEpisodes: true,
       excludeShorts: true,
       importScope: "ALL",
       keepManualEdits: true,
@@ -154,6 +156,10 @@ export class YouTubeWorkerService {
       excludeKeywords: [],
       ...((channelSync.importSettings as any) || {}),
     };
+    const isCustomPlaylist = Boolean(
+      channelSync.uploadsPlaylistId && !channelSync.uploadsPlaylistId.startsWith("UU")
+    );
+    const playlistOverride = isCustomPlaylist ? channelSync.uploadsPlaylistId || undefined : undefined;
 
     // 1. Démarrer la session de synchronisation
     const syncRun = await prisma.youtubeSyncRun.create({
@@ -190,17 +196,20 @@ export class YouTubeWorkerService {
 
       if(YouTubeCatalogService.available){
         if(selectedVideoIds){
-          allItems=await YouTubeCatalogService.videos(selectedVideoIds,channelSync.channelId);
+          allItems=await YouTubeCatalogService.videos(selectedVideoIds,channelSync.channelId,isCustomPlaylist);
           if(allItems.length!==new Set(selectedVideoIds).size)throw new Error("VIDEOS_UNAVAILABLE: Certaines vidéos sélectionnées ne sont plus accessibles. Actualisez la liste.");
         }else{
           // Catch up after an outage even if more than 15 videos were published.
           const since=new Date(channelSync.lastSuccessfulSyncAt || settings.futureSince || channelSync.createdAt).getTime();
           let pageToken:string|undefined;const seen=new Set<string>();const collected=new Map<string,ParsedRssItem>();
+          let pagesFetched = 0;
           do{
-            const page=await YouTubeCatalogService.page(channelSync.channelId,pageToken);
+            const page=await YouTubeCatalogService.page(channelSync.channelId,pageToken,playlistOverride);
+            pagesFetched++;
             for(const item of page.items)collected.set(item.youtubeVideoId!,item);
-            const hasOlder=page.items.some(item=>item.pubDate && item.pubDate.getTime()<=since);
-            pageToken=!hasOlder && page.items.length ? page.nextPageToken || undefined : undefined;
+            const hasOlder=!isInitialImport && page.items.some(item=>item.pubDate && item.pubDate.getTime()<=since);
+            const hitInitialCap=isInitialImport && pagesFetched>=5;
+            pageToken=!hasOlder && !hitInitialCap && page.items.length ? page.nextPageToken || undefined : undefined;
             if(pageToken){if(seen.has(pageToken))throw new Error("YOUTUBE_PAGINATION_ERROR: Actualisez la synchronisation.");seen.add(pageToken);}
           }while(pageToken);
           allItems=Array.from(collected.values());
@@ -227,12 +236,21 @@ export class YouTubeWorkerService {
         }
 
         // An initial selection never restricts future uploads. Only import newly published
-        // videos automatically; existing imports may still receive metadata updates.
+        // videos automatically; existing imports may still receive metadata updates,
+        // and older videos can still enrich matching existing audio episodes without creating new ones.
+        let mergeOnly = false;
         if(!isInitialImport){
           const cutoff=new Date(settings.futureSince || channelSync.createdAt).getTime();
           if(!item.pubDate || item.pubDate.getTime()<=cutoff){
             const existing=await prisma.youtubeImportedVideo.findUnique({where:{youtubeChannelId_videoId:{youtubeChannelId:channelSync.id,videoId}}});
-            if(!existing){counts.skipped++;continue;}
+            if(!existing){
+              if(settings.autoMergeAudioEpisodes !== false){
+                mergeOnly = true;
+              } else {
+                counts.skipped++;
+                continue;
+              }
+            }
           }
         }
         if((item as any).embeddable===false){counts.failed++;errors.push(videoId+": intégration YouTube indisponible");continue;}
@@ -279,7 +297,8 @@ export class YouTubeWorkerService {
             podcastId,
             item,
             settings,
-            isInitialImport
+            isInitialImport,
+            { podcastName: podcast.name, mergeOnly }
           );
           counts[outcome]++;
         } catch (itemErr: any) {
@@ -341,28 +360,40 @@ export class YouTubeWorkerService {
   }
 
   /**
-   * Importe ou met à jour une vidéo spécifique en tant qu'épisode vidéo YouTube.
+   * Importe, fusionne avec un épisode audio existant, ou met à jour une vidéo YouTube.
    */
-  private static async processVideoItem(
+  static async processVideoItem(
     youtubeChannelId: string,
     podcastId: string,
     item: ParsedRssItem,
     settings: YouTubeImportSettings,
-    isInitialImport: boolean
+    isInitialImport: boolean,
+    options: {
+      podcastName?: string | null;
+      mergeOnly?: boolean;
+      db?: PrismaClient;
+    } = {}
   ): Promise<"imported" | "updated" | "skipped"> {
+    const db = options.db ?? prisma;
     const videoId = item.youtubeVideoId!;
     const canonicalUrl = `https://www.youtube.com/watch?v=${videoId}`;
     const embedUrl = `https://www.youtube-nocookie.com/embed/${videoId}`;
 
     // 1. Déduplication : Vérifier si cette vidéo est déjà répertoriée dans cette chaîne YouTube
-    const existing = await prisma.youtubeImportedVideo.findUnique({
+    const existing = await db.youtubeImportedVideo.findUnique({
       where: {
         youtubeChannelId_videoId: {
           youtubeChannelId,
           videoId,
         },
       },
-      include: { localEpisode: true },
+      include: {
+        localEpisode: {
+          include: {
+            mediaSources: { select: { type: true } },
+          },
+        },
+      },
     });
 
     if (existing) {
@@ -371,12 +402,34 @@ export class YouTubeWorkerService {
       }
 
       let hasChanged = false;
+      const isMergedAudioEpisode =
+        existing.localEpisode.creationSource !== "EXTERNAL_IMPORT" ||
+        existing.localEpisode.mediaSources.some((s) => s.type === "AUDIO");
+
+      if (isMergedAudioEpisode) {
+        // Épisode audio fusionné : ne jamais écraser le titre ou la description audio
+        if (!existing.localEpisode.cover && item.thumbnailUrl) {
+          await db.episode.update({
+            where: { id: existing.localEpisodeId },
+            data: { cover: item.thumbnailUrl },
+          });
+          hasChanged = true;
+        }
+        if (existing.sourceHash !== item.fingerprint) {
+          await db.youtubeImportedVideo.update({
+            where: { id: existing.id },
+            data: { sourceHash: item.fingerprint, videoTitle: item.title },
+          });
+          hasChanged = true;
+        }
+        return hasChanged ? "updated" : "skipped";
+      }
 
       // Protection des modifications éditoriales locales
       const isProtected = settings.keepManualEdits && existing.localEpisode.isManuallyEdited;
 
       if (!isProtected && existing.sourceHash !== item.fingerprint) {
-        await prisma.episode.update({
+        await db.episode.update({
           where: { id: existing.localEpisodeId },
           data: {
             title: item.title,
@@ -385,7 +438,7 @@ export class YouTubeWorkerService {
           },
         });
 
-        await prisma.youtubeImportedVideo.update({
+        await db.youtubeImportedVideo.update({
           where: { id: existing.id },
           data: { sourceHash: item.fingerprint, videoTitle: item.title },
         });
@@ -397,7 +450,7 @@ export class YouTubeWorkerService {
     }
 
     // 2. Déduplication croisée : Vérifier si un épisode de cette émission a déjà cette source YouTube
-    const existingSource = await prisma.mediaSource.findFirst({
+    const existingSource = await db.mediaSource.findFirst({
       where: {
         episode: { podcastId },
         type: "VIDEO",
@@ -408,7 +461,7 @@ export class YouTubeWorkerService {
 
     if (existingSource) {
       // Enregistrer le lien dans youtubeImportedVideo pour mémoire
-      await prisma.youtubeImportedVideo.create({
+      await db.youtubeImportedVideo.create({
         data: {
           youtubeChannelId,
           videoId,
@@ -423,11 +476,142 @@ export class YouTubeWorkerService {
       return "skipped";
     }
 
+    // 2.5. Fusion automatique YouTube ↔ Audio : chercher un épisode audio existant correspondant dans cette émission
+    if (settings.autoMergeAudioEpisodes !== false) {
+      const audioCandidates = await db.episode.findMany({
+        where: {
+          podcastId,
+          status: { not: "ARCHIVED" },
+          mediaSources: { some: { type: "AUDIO" } },
+          NOT: {
+            mediaSources: {
+              some: { type: "VIDEO", provider: "YOUTUBE" },
+            },
+          },
+        },
+        select: {
+          id: true,
+          title: true,
+          publishedAt: true,
+          durationSeconds: true,
+          episodeNumber: true,
+          episodeType: true,
+          cover: true,
+          season: { select: { number: true } },
+        },
+      });
+
+      const match = YouTubeEpisodeMatcherService.findBestMatchingAudioEpisode(
+        {
+          videoId,
+          title: item.title,
+          publishedAt: item.pubDate,
+          durationSeconds: item.durationKnown ? item.durationSeconds : null,
+        },
+        audioCandidates.map((ep) => ({
+          id: ep.id,
+          title: ep.title,
+          publishedAt: ep.publishedAt,
+          durationSeconds: ep.durationSeconds,
+          episodeNumber: ep.episodeNumber,
+          seasonNumber: ep.season?.number ?? null,
+          episodeType: ep.episodeType,
+          cover: ep.cover,
+        })),
+        options.podcastName
+      );
+
+      if (match) {
+        const merged = await db.$transaction(async (tx) => {
+          const alreadyHasYoutube = await tx.mediaSource.findFirst({
+            where: {
+              episodeId: match.episode.id,
+              type: "VIDEO",
+              provider: "YOUTUBE",
+            },
+            select: { id: true },
+          });
+          if (alreadyHasYoutube) return false;
+
+          await tx.mediaSource.updateMany({
+            where: {
+              episodeId: match.episode.id,
+              type: "VIDEO",
+              isPrimaryVideo: true,
+            },
+            data: { isPrimaryVideo: false },
+          });
+
+          await tx.mediaSource.create({
+            data: {
+              episodeId: match.episode.id,
+              type: "VIDEO",
+              sourceType: "RSS_FEED",
+              provider: "YOUTUBE",
+              playbackMode: "EMBED",
+              isPrimaryVideo: true,
+              isPrimaryAudio: false,
+              externalId: videoId,
+              externalUrl: canonicalUrl,
+              embedUrl,
+              durationSeconds: item.durationSeconds > 0 ? item.durationSeconds : null,
+              mimeType: "video/youtube",
+              status: "ACTIVE",
+            },
+          });
+
+          const episodePatch: Record<string, unknown> = {};
+          if (!match.episode.cover && item.thumbnailUrl) {
+            episodePatch.cover = item.thumbnailUrl;
+          }
+          if (
+            (!match.episode.durationSeconds || match.episode.durationSeconds <= 0) &&
+            item.durationSeconds > 0
+          ) {
+            episodePatch.durationSeconds = item.durationSeconds;
+          }
+          if (Object.keys(episodePatch).length > 0) {
+            await tx.episode.update({
+              where: { id: match.episode.id },
+              data: episodePatch,
+            });
+          }
+
+          await tx.youtubeImportedVideo.create({
+            data: {
+              youtubeChannelId,
+              videoId,
+              videoTitle: item.title,
+              videoUrl: canonicalUrl,
+              publishedAt: item.pubDate,
+              sourceHash: item.fingerprint,
+              status: "IMPORTED",
+              localEpisodeId: match.episode.id,
+            },
+          });
+
+          return true;
+        });
+
+        if (merged) {
+          console.log(
+            `[YouTube Worker] Fusion auto vidéo ${videoId} → épisode audio "${match.episode.title}" (${match.episode.id}) [score=${match.score}, ${match.reason}]`
+          );
+          return "updated";
+        }
+      }
+    }
+
+    // Mode enrichissement uniquement (anciennes vidéos antérieures à futureSince) : ne crée pas de nouvel épisode
+    if (options.mergeOnly) {
+      return "skipped";
+    }
+
     // 3. Génération d'un slug unique pour l'épisode
     const slugBase = slugify(item.title) || `video-${videoId}`;
     let slug = slugBase;
     let c = 1;
-    while (await prisma.episode.findUnique({ where: { podcastId_slug: { podcastId, slug } } })) {
+    while (await db.episode.findUnique({ where: { podcastId_slug: { podcastId, slug } } })) {
       c++;
       slug = `${slugBase}-${c}`;
     }
@@ -439,7 +623,7 @@ export class YouTubeWorkerService {
     let createdEpisodeId: string | null = null;
 
     // 5. Création atomique de l'épisode et de sa source vidéo YouTube
-    await prisma.$transaction(async (tx) => {
+    await db.$transaction(async (tx) => {
       const episode = await tx.episode.create({
         data: {
           podcastId,

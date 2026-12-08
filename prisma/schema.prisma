@@ -677,6 +677,7 @@ model PodcastLanguage {
   language     Language @relation("PodcastSecondaryLanguages", fields: [languageCode], references: [code], onDelete: Cascade)
 
   @@id([podcastId, languageCode])
+  @@index([languageCode])
 }
 
 model PodcastMember {
@@ -777,8 +778,9 @@ model Episode {
   isPremium   Boolean     @default(false)
   premiumPrice Int?
 
-  languageCode String?
-  language     Language? @relation(fields: [languageCode], references: [code])
+  languageCode       String?
+  language           Language?         @relation(fields: [languageCode], references: [code])
+  secondaryLanguages EpisodeLanguage[]
 
   mediaSources        MediaSource[]
   people              EpisodePerson[]
@@ -1278,8 +1280,19 @@ model Language {
   primaryPodcasts   Podcast[]                @relation("PodcastPrimaryLanguage")
   secondaryPodcasts PodcastLanguage[]        @relation("PodcastSecondaryLanguages")
   episodes          Episode[]
+  secondaryEpisodes EpisodeLanguage[]        @relation("EpisodeSecondaryLanguages")
   transcripts       Transcript[]
   userPreferences   UserLanguagePreference[]
+}
+
+model EpisodeLanguage {
+  episodeId    String
+  episode      Episode  @relation(fields: [episodeId], references: [id], onDelete: Cascade)
+  languageCode String
+  language     Language @relation("EpisodeSecondaryLanguages", fields: [languageCode], references: [code], onDelete: Cascade)
+
+  @@id([episodeId, languageCode])
+  @@index([languageCode])
 }
 
 model Category {

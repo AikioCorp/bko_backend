@@ -1,5 +1,6 @@
 import { Response } from "express";
 import { sendError } from "./response.js";
+import { LanguageValidationError } from "./language.js";
 
 // Erreurs métier du parcours créateur → statut HTTP + message lisible pour l'interface.
 const MAP: Record<string, [number, string]> = {
@@ -29,6 +30,9 @@ const MAP: Record<string, [number, string]> = {
 
 /** Réponse d'erreur du parcours créateur ; toute erreur inconnue reste une 500 (message masqué en production). */
 export function creatorError(res: Response, error: any) {
+  if (error instanceof LanguageValidationError) {
+    return sendError(res, error.message, error.code, error.status);
+  }
   if (error?.code === "VALIDATION_FAILED") {
     return sendError(res, error.message || "Validation de publication échouée.", "VALIDATION_FAILED", 400, error.issues);
   }

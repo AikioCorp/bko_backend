@@ -6,6 +6,7 @@ import { EpisodeStatus, MediaType } from "@prisma/client";
 import { NotificationService } from "../../services/notification.service.js";
 import { ContentReviewService } from "../../services/content-review.service.js";
 import { EpisodePublishValidationService } from "../../services/episode-publish-validation.service.js";
+import { formatEpisodeLanguages, resolveLanguageMutation } from "../../utils/language.js";
 
 export class CreatorEpisodeService {
   static async listAllEpisodes(
@@ -42,8 +43,19 @@ export class CreatorEpisodeService {
       orderBy: { createdAt: "desc" },
       include: {
         podcast: {
-          select: { id: true, name: true, slug: true, cover: true, status: true },
+          select: {
+            id: true,
+            name: true,
+            slug: true,
+            cover: true,
+            status: true,
+            primaryLanguageCode: true,
+            primaryLanguage: true,
+            secondaryLanguages: { include: { language: true } },
+          },
         },
+        language: true,
+        secondaryLanguages: { include: { language: true } },
         mediaSources: {
           include: { mediaAsset: true },
         },
@@ -74,11 +86,11 @@ export class CreatorEpisodeService {
 
     return episodes.map((ep) => {
       const plays = Math.max(dailyMap.get(ep.id) || 0, sessionMap.get(ep.id) || 0);
-      return {
+      return formatEpisodeLanguages({
         ...ep,
         plays,
         _count: { plays },
-      };
+      });
     });
   }
 
@@ -88,7 +100,7 @@ export class CreatorEpisodeService {
     });
     if (!member) throw new Error("FORBIDDEN");
 
-    return prisma.episode.findMany({
+    const episodes = await prisma.episode.findMany({
       where: {
         podcastId,
         ...(status ? { status } : {}),
@@ -96,8 +108,19 @@ export class CreatorEpisodeService {
       orderBy: { createdAt: "desc" },
       include: {
         podcast: {
-          select: { id: true, name: true, slug: true, cover: true, status: true },
+          select: {
+            id: true,
+            name: true,
+            slug: true,
+            cover: true,
+            status: true,
+            primaryLanguageCode: true,
+            primaryLanguage: true,
+            secondaryLanguages: { include: { language: true } },
+          },
         },
+        language: true,
+        secondaryLanguages: { include: { language: true } },
         mediaSources: {
           include: { mediaAsset: true },
         },
@@ -105,6 +128,7 @@ export class CreatorEpisodeService {
         people: { include: { person: true } },
       },
     });
+    return episodes.map((ep) => formatEpisodeLanguages(ep));
   }
 
   static async createEpisode(
@@ -118,6 +142,12 @@ export class CreatorEpisodeService {
       seasonNumber?: number;
       episodeNumber?: number;
       languageCode?: string;
+      language?: any;
+      languageId?: string;
+      languageCodes?: string[];
+      languages?: any[];
+      secondaryLanguageCodes?: string[];
+      secondaryLanguages?: any[];
       topicIds?: string[];
       peopleIds?: Array<{ personId: string; role?: any }>;
       status?: EpisodeStatus;
@@ -163,6 +193,17 @@ export class CreatorEpisodeService {
       slug = `${slugBase}-${count}`;
     }
 
+    const podcast = await prisma.podcast.findUnique({
+      where: { id: podcastId },
+      select: { primaryLanguageCode: true, secondaryLanguages: { select: { languageCode: true } } },
+    });
+
+    const langMutation = await resolveLanguageMutation(data, { allowNullPrimary: true });
+    const resolvedPrimaryLang = langMutation ? langMutation.primaryCode : (podcast?.primaryLanguageCode ?? "fr");
+    const resolvedSecondaryLangs = langMutation
+      ? (langMutation.secondaryCodes ?? [])
+      : (podcast?.secondaryLanguages.map((l) => l.languageCode).filter((c) => c !== resolvedPrimaryLang) ?? []);
+
     const episode = await prisma.episode.create({
       data: {
         podcastId,
@@ -172,9 +213,16 @@ export class CreatorEpisodeService {
         cover: data.cover || undefined,
         seasonId: resolvedSeasonId,
         episodeNumber: resolvedEpisodeNumber,
-        languageCode: data.languageCode || "fr",
+        languageCode: resolvedPrimaryLang,
         // Toujours brouillon : la publication passe par publish/schedule (média prêt, validation, marché).
         status: EpisodeStatus.DRAFT,
+        ...(resolvedSecondaryLangs.length > 0
+          ? {
+              secondaryLanguages: {
+                create: resolvedSecondaryLangs.map((languageCode) => ({ languageCode })),
+              },
+            }
+          : {}),
         ...(data.topicIds
           ? {
               topics: {
@@ -191,13 +239,15 @@ export class CreatorEpisodeService {
           : {}),
       },
       include: {
+        language: true,
+        secondaryLanguages: { include: { language: true } },
         mediaSources: true,
         season: true,
         people: { include: { person: true } },
       },
     });
 
-    return episode;
+    return formatEpisodeLanguages(episode);
   }
 
   static async addMediaSource(
@@ -219,21 +269,59 @@ export class CreatorEpisodeService {
     if (!member || member.role === "ANALYST") throw new Error("FORBIDDEN");
 
     const resolved = MediaResolverService.resolveUrl(data.rawUrl, data.mediaTypePreference);
-    const isPrimaryAudio = data.isPrimaryAudio ?? resolved.type === "AUDIO";
-    const isPrimaryVideo = data.isPrimaryVideo ?? resolved.type === "VIDEO";
+    const isPrimaryAudio = resolved.type === "AUDIO" ? (data.isPrimaryAudio ?? true) : false;
+    const isPrimaryVideo = resolved.type === "VIDEO" ? (data.isPrimaryVideo ?? true) : false;
 
     return prisma.$transaction(async (tx) => {
       if (isPrimaryAudio) {
         await tx.mediaSource.updateMany({
-          where: { episodeId, isPrimaryAudio: true },
+          where: { episodeId, type: "AUDIO", isPrimaryAudio: true },
           data: { isPrimaryAudio: false },
         });
       }
       if (isPrimaryVideo) {
         await tx.mediaSource.updateMany({
-          where: { episodeId, isPrimaryVideo: true },
+          where: { episodeId, type: "VIDEO", isPrimaryVideo: true },
           data: { isPrimaryVideo: false },
         });
+      }
+
+      // Pour YouTube : remplacer proprement l'éventuelle source YouTube existante (même sur un épisode publié) sans toucher à l'audio.
+      if (resolved.provider === "YOUTUBE" && resolved.type === "VIDEO") {
+        const existingYoutube = await tx.mediaSource.findFirst({
+          where: {
+            episodeId,
+            type: "VIDEO",
+            provider: "YOUTUBE",
+          },
+        });
+
+        if (!episode.cover && resolved.externalId) {
+          await tx.episode.update({
+            where: { id: episodeId },
+            data: { cover: `https://i.ytimg.com/vi/${resolved.externalId}/hqdefault.jpg` },
+          });
+        }
+
+        if (existingYoutube) {
+          return tx.mediaSource.update({
+            where: { id: existingYoutube.id },
+            data: {
+              type: "VIDEO",
+              sourceType: "EXTERNAL",
+              provider: "YOUTUBE",
+              playbackMode: "EMBED",
+              externalUrl: resolved.externalUrl,
+              embedUrl: resolved.embedUrl,
+              externalId: resolved.externalId,
+              isPrimaryAudio: false,
+              isPrimaryVideo: true,
+              status: "ACTIVE",
+              lastError: null,
+              lastCheckedAt: new Date(),
+            },
+          });
+        }
       }
 
       // Idempotence lors d'une nouvelle tentative : si une source externe du même type existe déjà sur un brouillon (ou avec la même URL), la mettre à jour sans dupliquer

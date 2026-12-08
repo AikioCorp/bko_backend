@@ -1,4 +1,5 @@
 import { prisma } from "../../config/prisma.js";
+import { getEffectiveEpisodeLanguageCodes } from "../../utils/language.js";
 
 export type HeroSlide = {
   kind: "resume" | "for_you" | "most_listened" | "top_rated" | "popular" | "new";
@@ -16,11 +17,13 @@ const episodeInclude = {
       cover: true,
       primaryLanguageCode: true,
       primaryLanguage: true,
+      secondaryLanguages: { include: { language: true } },
       categories: { include: { category: true } },
     },
   },
   mediaSources: true,
   language: true,
+  secondaryLanguages: { include: { language: true } },
 } as const;
 
 const published = { status: "PUBLISHED" as const, podcast: { status: "PUBLISHED" as const } };
@@ -214,7 +217,8 @@ export class HeroService {
           reason = reason || `Parce que vous écoutez ${bestName}`;
         }
         if (heardPodcasts.has(e.podcastId)) score += 1.5;
-        if (languages.size && languages.has(e.languageCode || e.podcast?.primaryLanguageCode)) {
+        const epLangs = getEffectiveEpisodeLanguageCodes(e);
+        if (languages.size && epLangs.some((code) => languages.has(code))) {
           score += 2;
           reason = reason || "Dans votre langue";
         }
