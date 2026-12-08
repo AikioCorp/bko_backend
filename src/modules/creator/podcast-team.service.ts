@@ -9,6 +9,14 @@ import { AuditService } from "../../services/audit.service.js";
 
 const ROLE_LABELS: Record<string, string> = { OWNER: "propriétaire", ADMIN: "administrateur", EDITOR: "éditeur", ANALYST: "analyste" };
 
+export type PreviousOwnerRole = "ADMIN" | "EDITOR" | "ANALYST" | "REMOVE";
+
+export interface PodcastTeamDeps {
+  db?: typeof prisma;
+  audit?: Pick<typeof AuditService, "logAction">;
+  notify?: Pick<typeof NotificationService, "notify">;
+}
+
 export class PodcastTeamService {
   /** Recherche d'utilisateurs existants pour ajout direct à une équipe */
   static async searchUsers(query: string) {
@@ -44,11 +52,25 @@ export class PodcastTeamService {
     podcastId: string,
     input: { userId?: string; email?: string; role: PodcastMemberRole },
     isStaffAdmin: boolean = false,
-    ip?: string
+    ip?: string,
+    deps?: PodcastTeamDeps
   ) {
+    const db = deps?.db ?? prisma;
+    const audit = deps?.audit ?? AuditService;
+    const notifier = deps?.notify ?? NotificationService;
+
+    // 0. Vérifier que l'émission existe
+    const podcast = await db.podcast.findUnique({
+      where: { id: podcastId },
+      select: { id: true, name: true, slug: true, ownershipStatus: true },
+    });
+    if (!podcast) {
+      throw new Error("NOT_FOUND");
+    }
+
     // 1. Contrôle des droits de l'acteur
     if (!isStaffAdmin) {
-      const mine = await this.myRole(actorUserId, podcastId);
+      const mine = await this.myRole(actorUserId, podcastId, db);
       if (mine !== "OWNER") throw new Error("FORBIDDEN");
     }
 
@@ -61,13 +83,13 @@ export class PodcastTeamService {
     // 3. Résolution de l'utilisateur cible (par id ou par email)
     let targetUser = null;
     if (input.userId) {
-      targetUser = await prisma.user.findUnique({
+      targetUser = await db.user.findUnique({
         where: { id: input.userId },
         select: { id: true, fullName: true, email: true, avatar: true, isSuspended: true },
       });
     } else if (input.email) {
       const normalizedEmail = input.email.trim().toLowerCase();
-      targetUser = await prisma.user.findUnique({
+      targetUser = await db.user.findUnique({
         where: { email: normalizedEmail },
         select: { id: true, fullName: true, email: true, avatar: true, isSuspended: true },
       });
@@ -81,7 +103,7 @@ export class PodcastTeamService {
     }
 
     // 4. Vérification de l'état existant (idempotence stricte et protection contre réécriture silencieuse)
-    const existing = await prisma.podcastMember.findUnique({
+    const existing = await db.podcastMember.findUnique({
       where: { podcastId_userId: { podcastId, userId: targetUser.id } },
       include: {
         user: { select: { id: true, fullName: true, email: true, avatar: true } },
@@ -90,6 +112,12 @@ export class PodcastTeamService {
 
     if (existing) {
       if (existing.role === input.role) {
+        if (input.role === "OWNER" && podcast.ownershipStatus === "UNCLAIMED") {
+          await db.podcast.update({
+            where: { id: podcastId },
+            data: { ownershipStatus: "CLAIMED" },
+          });
+        }
         return {
           success: true,
           alreadyMember: true,
@@ -100,21 +128,30 @@ export class PodcastTeamService {
       throw new Error("MEMBER_ALREADY_EXISTS_WITH_ROLE");
     }
 
-    // 5. Création effective et immédiate de l'appartenance
-    const newMember = await prisma.podcastMember.create({
-      data: {
-        podcastId,
-        userId: targetUser.id,
-        role: input.role,
-      },
-      include: {
-        user: { select: { id: true, fullName: true, email: true, avatar: true } },
-        podcast: { select: { id: true, name: true, slug: true } },
-      },
+    // 5. Création effective et immédiate de l'appartenance (+ statut CLAIMED si OWNER)
+    const newMember = await db.$transaction(async (tx) => {
+      const created = await tx.podcastMember.create({
+        data: {
+          podcastId,
+          userId: targetUser.id,
+          role: input.role,
+        },
+        include: {
+          user: { select: { id: true, fullName: true, email: true, avatar: true } },
+          podcast: { select: { id: true, name: true, slug: true } },
+        },
+      });
+      if (input.role === "OWNER" && podcast.ownershipStatus === "UNCLAIMED") {
+        await tx.podcast.update({
+          where: { id: podcastId },
+          data: { ownershipStatus: "CLAIMED" },
+        });
+      }
+      return created;
     });
 
     // 6. Journalisation d'audit
-    await AuditService.logAction({
+    await audit.logAction({
       actorId: actorUserId,
       action: "PODCAST_MEMBER_DIRECT_ADDED",
       entityType: "Podcast",
@@ -128,18 +165,22 @@ export class PodcastTeamService {
       ipAddress: ip,
     });
 
-    // 7. Notification de bout en bout (in-app, push et email avec bouton « Ouvrir l’émission »)
-    await NotificationService.notify(
-      [targetUser.id],
-      {
-        type: "TEAM_MEMBER_ADDED",
-        title: `Vous avez été ajouté à l'équipe : ${newMember.podcast.name}`,
-        body: `Vous êtes maintenant ${ROLE_LABELS[input.role]} de ce podcast. Votre accès au Studio est immédiatement actif.`,
-        link: `/studio/podcasts/${podcastId}`,
-        actionLabel: "Ouvrir l’émission",
-      },
-      { email: true }
-    );
+    // 7. Notification de bout en bout (non bloquante)
+    try {
+      await notifier.notify(
+        [targetUser.id],
+        {
+          type: "TEAM_MEMBER_ADDED",
+          title: `Vous avez été ajouté à l'équipe : ${newMember.podcast.name}`,
+          body: `Vous êtes maintenant ${ROLE_LABELS[input.role]} de ce podcast. Votre accès au Studio est immédiatement actif.`,
+          link: `/studio/podcasts/${podcastId}`,
+          actionLabel: "Ouvrir l’émission",
+        },
+        { email: true }
+      );
+    } catch (err) {
+      console.error("[podcast-team] Notification directAddMember failed:", err);
+    }
 
     return {
       success: true,
@@ -163,39 +204,63 @@ export class PodcastTeamService {
     });
   }
 
-  private static async myRole(userId: string, podcastId: string) {
-    const m = await prisma.podcastMember.findUnique({ where: { podcastId_userId: { podcastId, userId } } });
+  private static async myRole(userId: string, podcastId: string, db: typeof prisma = prisma) {
+    const m = await db.podcastMember.findUnique({ where: { podcastId_userId: { podcastId, userId } } });
     if (!m) throw new Error("FORBIDDEN");
     return m.role;
   }
 
-  private static async ownersCount(podcastId: string) {
-    return prisma.podcastMember.count({ where: { podcastId, role: "OWNER" } });
+  private static async ownersCount(podcastId: string, db: typeof prisma = prisma) {
+    return db.podcastMember.count({ where: { podcastId, role: "OWNER" } });
   }
 
-  /** Change le rôle d'un membre. Seul un OWNER touche aux rôles OWNER/ADMIN ; on garde toujours un OWNER. */
-  static async updateMemberRole(userId: string, podcastId: string, targetUserId: string, role: PodcastMemberRole) {
-    const mine = await this.myRole(userId, podcastId);
-    if (mine !== "OWNER" && mine !== "ADMIN") throw new Error("FORBIDDEN");
-    if (userId === targetUserId) throw new Error("CANNOT_EDIT_SELF");
+  /** Change le rôle d'un membre. Seul un OWNER (ou staff admin) touche aux rôles OWNER/ADMIN ; on garde toujours un OWNER. */
+  static async updateMemberRole(
+    userId: string,
+    podcastId: string,
+    targetUserId: string,
+    role: PodcastMemberRole,
+    isStaffAdmin: boolean = false
+  ) {
+    if (!isStaffAdmin) {
+      const mine = await this.myRole(userId, podcastId);
+      if (mine !== "OWNER" && mine !== "ADMIN") throw new Error("FORBIDDEN");
+      if (userId === targetUserId) throw new Error("CANNOT_EDIT_SELF");
+
+      const targetCheck = await prisma.podcastMember.findUnique({ where: { podcastId_userId: { podcastId, userId: targetUserId } } });
+      if (!targetCheck) throw new Error("MEMBER_NOT_FOUND");
+      const elevated = (r: PodcastMemberRole) => r === "OWNER" || r === "ADMIN";
+      if ((elevated(role) || elevated(targetCheck.role)) && mine !== "OWNER") throw new Error("FORBIDDEN");
+    }
 
     const target = await prisma.podcastMember.findUnique({ where: { podcastId_userId: { podcastId, userId: targetUserId } } });
     if (!target) throw new Error("MEMBER_NOT_FOUND");
-    const elevated = (r: PodcastMemberRole) => r === "OWNER" || r === "ADMIN";
-    if ((elevated(role) || elevated(target.role)) && mine !== "OWNER") throw new Error("FORBIDDEN");
     if (target.role === "OWNER" && role !== "OWNER" && (await this.ownersCount(podcastId)) <= 1) throw new Error("CANNOT_REMOVE_OWNER");
 
-    const updated = await prisma.podcastMember.update({
-      where: { podcastId_userId: { podcastId, userId: targetUserId } },
-      data: { role },
-      include: { user: { select: { id: true, fullName: true, email: true, avatar: true } }, podcast: { select: { name: true } } },
+    const updated = await prisma.$transaction(async (tx) => {
+      const m = await tx.podcastMember.update({
+        where: { podcastId_userId: { podcastId, userId: targetUserId } },
+        data: { role },
+        include: { user: { select: { id: true, fullName: true, email: true, avatar: true } }, podcast: { select: { name: true, ownershipStatus: true } } },
+      });
+      if (role === "OWNER" && m.podcast.ownershipStatus === "UNCLAIMED") {
+        await tx.podcast.update({
+          where: { id: podcastId },
+          data: { ownershipStatus: "CLAIMED" },
+        });
+      }
+      return m;
     });
-    await NotificationService.notify([targetUserId], {
-      type: "TEAM_ROLE_CHANGED",
-      title: `Votre rôle a changé : ${updated.podcast.name}`,
-      body: `Vous êtes maintenant ${ROLE_LABELS[role]} de ce podcast.`,
-      link: `/studio/podcasts/${podcastId}`,
-    });
+    try {
+      await NotificationService.notify([targetUserId], {
+        type: "TEAM_ROLE_CHANGED",
+        title: `Votre rôle a changé : ${updated.podcast.name}`,
+        body: `Vous êtes maintenant ${ROLE_LABELS[role]} de ce podcast.`,
+        link: `/studio/podcasts/${podcastId}`,
+      });
+    } catch (err) {
+      console.error("[podcast-team] Notification updateMemberRole failed:", err);
+    }
     return updated;
   }
 
@@ -222,6 +287,196 @@ export class PodcastTeamService {
       });
     }
     return { message: userId === targetUserId ? "Vous avez quitté l'équipe" : "Membre retiré de l'équipe" };
+  }
+
+  /**
+   * Transfert atomique de propriété d'un podcast vers un utilisateur existant actif
+   * (déjà membre ou non). Garantit qu'il reste toujours au moins un OWNER.
+   */
+  static async transferOwnership(
+    actorUserId: string,
+    podcastId: string,
+    input: {
+      newOwnerUserId?: string;
+      userId?: string;
+      email?: string;
+      newOwnerEmail?: string;
+      previousOwnerRole?: PreviousOwnerRole;
+    },
+    isStaffAdmin: boolean = false,
+    ip?: string,
+    deps?: PodcastTeamDeps
+  ) {
+    const db = deps?.db ?? prisma;
+    const audit = deps?.audit ?? AuditService;
+    const notifier = deps?.notify ?? NotificationService;
+
+    const podcast = await db.podcast.findUnique({
+      where: { id: podcastId },
+      select: { id: true, name: true, slug: true, ownershipStatus: true },
+    });
+    if (!podcast) throw new Error("NOT_FOUND");
+
+    if (!isStaffAdmin) {
+      const mine = await this.myRole(actorUserId, podcastId, db);
+      if (mine !== "OWNER") throw new Error("FORBIDDEN");
+    }
+
+    const previousOwnerRole: PreviousOwnerRole = input.previousOwnerRole ?? "ADMIN";
+    const allowedPreviousRoles: PreviousOwnerRole[] = ["ADMIN", "EDITOR", "ANALYST", "REMOVE"];
+    if (!allowedPreviousRoles.includes(previousOwnerRole)) {
+      throw new Error("FORBIDDEN");
+    }
+
+    const targetId = input.newOwnerUserId ?? input.userId;
+    const targetEmail = input.newOwnerEmail ?? input.email;
+    let targetUser = null;
+    if (targetId) {
+      targetUser = await db.user.findUnique({
+        where: { id: targetId },
+        select: { id: true, fullName: true, email: true, avatar: true, isSuspended: true },
+      });
+    } else if (targetEmail) {
+      targetUser = await db.user.findUnique({
+        where: { email: targetEmail.trim().toLowerCase() },
+        select: { id: true, fullName: true, email: true, avatar: true, isSuspended: true },
+      });
+    }
+    if (!targetUser) throw new Error("USER_NOT_FOUND");
+    if (targetUser.isSuspended) throw new Error("USER_SUSPENDED");
+
+    if (!isStaffAdmin && actorUserId === targetUser.id) {
+      throw new Error("CANNOT_TRANSFER_TO_SELF");
+    }
+
+    const txResult = await db.$transaction(async (tx) => {
+      const existingNewOwner = await tx.podcastMember.findUnique({
+        where: { podcastId_userId: { podcastId, userId: targetUser.id } },
+        select: { role: true },
+      });
+
+      const previousOwnerIds = isStaffAdmin
+        ? (
+            await tx.podcastMember.findMany({
+              where: { podcastId, role: "OWNER", userId: { not: targetUser.id } },
+              select: { userId: true },
+            })
+          ).map((m) => m.userId)
+        : [actorUserId];
+
+      const newOwner = await tx.podcastMember.upsert({
+        where: { podcastId_userId: { podcastId, userId: targetUser.id } },
+        create: { podcastId, userId: targetUser.id, role: "OWNER" },
+        update: { role: "OWNER" },
+        include: {
+          user: { select: { id: true, fullName: true, email: true, avatar: true } },
+        },
+      });
+
+      if (previousOwnerIds.length > 0) {
+        if (previousOwnerRole === "REMOVE") {
+          await tx.podcastMember.deleteMany({
+            where: { podcastId, userId: { in: previousOwnerIds } },
+          });
+        } else {
+          await tx.podcastMember.updateMany({
+            where: { podcastId, userId: { in: previousOwnerIds } },
+            data: { role: previousOwnerRole },
+          });
+        }
+      }
+
+      if (podcast.ownershipStatus === "UNCLAIMED") {
+        await tx.podcast.update({
+          where: { id: podcastId },
+          data: { ownershipStatus: "CLAIMED" },
+        });
+      }
+
+      const members = await tx.podcastMember.findMany({
+        where: { podcastId },
+        include: {
+          user: { select: { id: true, fullName: true, email: true, avatar: true } },
+        },
+        orderBy: { id: "asc" },
+      });
+
+      return {
+        newOwner,
+        members,
+        previousOwnerIds,
+        wasAlreadyMember: Boolean(existingNewOwner),
+        wasAlreadyOwner: existingNewOwner?.role === "OWNER",
+      };
+    });
+
+    await audit.logAction({
+      actorId: actorUserId,
+      action: "PODCAST_OWNERSHIP_TRANSFERRED",
+      entityType: "Podcast",
+      entityId: podcastId,
+      newState: {
+        newOwnerUserId: targetUser.id,
+        newOwnerEmail: targetUser.email,
+        previousOwnerIds: txResult.previousOwnerIds,
+        previousOwnerRole,
+        transferredByStaff: isStaffAdmin,
+      },
+      ipAddress: ip,
+    });
+
+    try {
+      if (!txResult.wasAlreadyOwner) {
+        await notifier.notify(
+          [targetUser.id],
+          {
+            type: txResult.wasAlreadyMember ? "TEAM_ROLE_CHANGED" : "TEAM_MEMBER_ADDED",
+            title: `Vous êtes désormais propriétaire : ${podcast.name}`,
+            body: `La propriété de ce podcast vous a été transférée. Votre accès propriétaire au Studio est actif.`,
+            link: `/studio/podcasts/${podcastId}`,
+            actionLabel: "Ouvrir l’émission",
+          },
+          { email: true }
+        );
+      }
+
+      const otherDemotedOwners = txResult.previousOwnerIds.filter((id) => id !== actorUserId);
+      if (otherDemotedOwners.length > 0) {
+        if (previousOwnerRole === "REMOVE") {
+          await notifier.notify(
+            otherDemotedOwners,
+            {
+              type: "TEAM_REMOVED",
+              title: `Propriété transférée : ${podcast.name}`,
+              body: `La propriété de ce podcast a été transférée à ${targetUser.fullName} et vous avez été retiré de l'équipe.`,
+              link: "/studio",
+            },
+            { email: true }
+          );
+        } else {
+          await notifier.notify(
+            otherDemotedOwners,
+            {
+              type: "TEAM_ROLE_CHANGED",
+              title: `Propriété transférée : ${podcast.name}`,
+              body: `La propriété de ce podcast a été transférée à ${targetUser.fullName}. Votre rôle est désormais ${ROLE_LABELS[previousOwnerRole]}.`,
+              link: `/studio/podcasts/${podcastId}`,
+              actionLabel: "Ouvrir l’émission",
+            },
+            { email: true }
+          );
+        }
+      }
+    } catch (err) {
+      console.error("[podcast-team] Notification transferOwnership failed:", err);
+    }
+
+    return {
+      podcastId,
+      newOwner: txResult.newOwner,
+      previousOwnerRole,
+      members: txResult.members,
+    };
   }
 
   static async listInvitations(userId: string, podcastId: string) {

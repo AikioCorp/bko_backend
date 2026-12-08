@@ -123,12 +123,25 @@ test("unconfigured trending falls back to DB and handles an empty catalogue", as
   assert.equal(result.configured, false); assert.equal(result.source, "database"); assert.deepEqual(result.items, []);
 });
 
+function stubEmptyUserSignals() {
+  stub(prisma.userTopicPreference, "findMany", async () => []);
+  stub(prisma.podcastFollow, "findMany", async () => []);
+  stub(prisma.playbackHistory, "findMany", async () => []);
+  stub(prisma.listeningSession, "findMany", async () => []);
+  stub(prisma.episodeLike, "findMany", async () => []);
+  stub(prisma.savedEpisode, "findMany", async () => []);
+}
+
 test("for-you combines topics/follows, avoids duplicates and excludes history and hidden content", async () => {
   configure(""); const queries: any[] = [];
   stub(prisma.userRecommendationProfile, "findUnique", async () => ({ personalizationActive: true }));
+  stubEmptyUserSignals();
   stub(prisma.episodeDailyStats, "groupBy", async () => []);
   stub(prisma.episode, "findMany", async (query: any) => {
-    queries.push(query); const id = `ep${queries.length}`; return [card(id)];
+    queries.push(query);
+    return queries.length === 1
+      ? [card("ep1"), card("ep2"), card("ep1")]
+      : [card("ep3"), card("ep4")];
   });
   const result = await Recommendations.forYou({ userId: "user", topics: ["culture"], recentEpisodeIds: ["seen"], limit: 4 });
   assert.equal(result.source, "personalized"); assert.equal(result.items.length, 4);
@@ -139,7 +152,141 @@ test("for-you combines topics/follows, avoids duplicates and excludes history an
   assert.deepEqual(exclusions.listeningSessions, { none: { userId: "user" } });
   assert.equal(exclusions.podcast.contentFeedback.none.action, "HIDE_PODCAST");
   assert.ok(JSON.stringify(queries[0]).includes('"slug":{"in":["culture"]}'));
-  assert.ok(JSON.stringify(queries[2]).includes('"followers":{"some":{"userId":"user"}}'));
+  assert.ok(JSON.stringify(queries[0]).includes('"followers":{"some":{"userId":"user"}}'));
+});
+
+test("for-you ranks personalized content differently for a logged-in listener vs an anonymous guest", async () => {
+  configure("");
+  const now = new Date();
+  const daysAgo = (d: number) => new Date(now.getTime() - d * 86_400_000);
+
+  // Catalogue: 2 popular generic episodes (sport) + 3 episodes matching user's tech/culture listening history, likes & follows
+  const epSportHot1 = {
+    id: "ep-sport-hot-1", title: "Foot Bamako", slug: "ep-sport-hot-1", summary: null, cover: null,
+    durationSeconds: 1800, publishedAt: daysAgo(1), episodeType: "FULL", isPremium: false, podcastId: "pod-sport",
+    podcast: { id: "pod-sport", name: "Sport FM", slug: "sport-fm", cover: null, isPremium: false, topics: [{ topic: { id: "t-sport", name: "Sport", slug: "sport" } }], categories: [{ categoryId: "cat-sport" }] },
+    topics: [{ topic: { id: "t-sport", name: "Sport", slug: "sport" } }],
+  };
+  const epSportHot2 = {
+    id: "ep-sport-hot-2", title: "Basket Mali", slug: "ep-sport-hot-2", summary: null, cover: null,
+    durationSeconds: 1500, publishedAt: daysAgo(1), episodeType: "FULL", isPremium: false, podcastId: "pod-sport",
+    podcast: { id: "pod-sport", name: "Sport FM", slug: "sport-fm", cover: null, isPremium: false, topics: [{ topic: { id: "t-sport", name: "Sport", slug: "sport" } }], categories: [{ categoryId: "cat-sport" }] },
+    topics: [{ topic: { id: "t-sport", name: "Sport", slug: "sport" } }],
+  };
+  const epTechNew = {
+    id: "ep-tech-new", title: "IA à Bamako", slug: "ep-tech-new", summary: null, cover: null,
+    durationSeconds: 2100, publishedAt: daysAgo(2), episodeType: "FULL", isPremium: false, podcastId: "pod-tech",
+    podcast: { id: "pod-tech", name: "Tech Mali", slug: "tech-mali", cover: null, isPremium: false, topics: [{ topic: { id: "t-tech", name: "Tech", slug: "tech" } }], categories: [{ categoryId: "cat-tech" }] },
+    topics: [{ topic: { id: "t-tech", name: "Tech", slug: "tech" } }],
+  };
+  const epCultureNew = {
+    id: "ep-culture-new", title: "Kora & Griots", slug: "ep-culture-new", summary: null, cover: null,
+    durationSeconds: 2400, publishedAt: daysAgo(3), episodeType: "FULL", isPremium: false, podcastId: "pod-culture",
+    podcast: { id: "pod-culture", name: "Culture BKO", slug: "culture-bko", cover: null, isPremium: false, topics: [{ topic: { id: "t-culture", name: "Culture", slug: "culture" } }], categories: [{ categoryId: "cat-culture" }] },
+    topics: [{ topic: { id: "t-culture", name: "Culture", slug: "culture" } }],
+  };
+  const epTechSimilar = {
+    id: "ep-tech-similar", title: "Startups Sahel", slug: "ep-tech-similar", summary: null, cover: null,
+    durationSeconds: 1900, publishedAt: daysAgo(4), episodeType: "FULL", isPremium: false, podcastId: "pod-sahel-tech",
+    podcast: { id: "pod-sahel-tech", name: "Sahel Tech", slug: "sahel-tech", cover: null, isPremium: false, topics: [{ topic: { id: "t-tech", name: "Tech", slug: "tech" } }], categories: [{ categoryId: "cat-tech" }] },
+    topics: [{ topic: { id: "t-tech", name: "Tech", slug: "tech" } }],
+  };
+  const epAlreadyListened = {
+    id: "ep-tech-old-done", title: "Déjà écouté", slug: "ep-tech-old-done", summary: null, cover: null,
+    durationSeconds: 1800, publishedAt: daysAgo(5), episodeType: "FULL", isPremium: false, podcastId: "pod-tech",
+    podcast: { id: "pod-tech", name: "Tech Mali", slug: "tech-mali", cover: null, isPremium: false, topics: [{ topic: { id: "t-tech", name: "Tech", slug: "tech" } }], categories: [{ categoryId: "cat-tech" }] },
+    topics: [{ topic: { id: "t-tech", name: "Tech", slug: "tech" } }],
+  };
+  const catalog = [epSportHot1, epSportHot2, epTechNew, epCultureNew, epTechSimilar, epAlreadyListened];
+  const listenedIds = new Set(["ep-tech-old-done"]);
+
+  stub(prisma.user, "findUnique", async () => ({ isSuspended: false }));
+  stub(prisma.userRecommendationProfile, "findUnique", async () => ({
+    personalizationActive: true,
+    topicScores: { "t-tech": 2.5 },
+    categoryScores: { "cat-tech": 1.5 },
+    recentSignals: {},
+  }));
+  stub(prisma.userTopicPreference, "findMany", async () => [{ topicId: "t-culture" }]);
+  stub(prisma.podcastFollow, "findMany", async () => [{
+    podcastId: "pod-tech",
+    podcast: { topics: [{ topicId: "t-tech" }], categories: [{ categoryId: "cat-tech" }] },
+  }]);
+  stub(prisma.playbackHistory, "findMany", async () => [{
+    completed: true, positionSeconds: 1800, lastPlayedAt: daysAgo(1),
+    episode: { podcastId: "pod-tech", topics: [{ topicId: "t-tech" }], podcast: { topics: [{ topicId: "t-tech" }], categories: [{ categoryId: "cat-tech" }] } },
+  }]);
+  stub(prisma.listeningSession, "findMany", async () => []);
+  stub(prisma.episodeLike, "findMany", async () => [{
+    createdAt: daysAgo(1),
+    episode: { podcastId: "pod-culture", topics: [{ topicId: "t-culture" }], podcast: { topics: [{ topicId: "t-culture" }], categories: [{ categoryId: "cat-culture" }] } },
+  }]);
+  stub(prisma.savedEpisode, "findMany", async () => []);
+  // Generic popularity favors Sport FM episodes
+  stub(prisma.episodeDailyStats, "groupBy", async () => [
+    { episodeId: "ep-sport-hot-1", _sum: { plays: 500 } },
+    { episodeId: "ep-sport-hot-2", _sum: { plays: 400 } },
+    { episodeId: "ep-tech-new", _sum: { plays: 20 } },
+  ]);
+  stub(prisma.episode, "findMany", async (query: any) => {
+    const serialized = JSON.stringify(query.where);
+    const excludeHistory = serialized.includes('"histories":{"none":{"userId":"listener-1"}}');
+    const pool = catalog.filter(ep => !(excludeHistory && listenedIds.has(ep.id)));
+    // Trending by explicit IDs
+    const inIds: string[] | undefined = query.where?.AND?.[1]?.AND?.[1]?.id?.in;
+    if (inIds) return pool.filter(ep => inIds.includes(ep.id));
+    // Personalized candidate OR query
+    const orClauses = query.where?.AND?.[1]?.AND?.[1]?.OR;
+    if (Array.isArray(orClauses)) {
+      return pool.filter(ep => {
+        const epTopics = new Set([...ep.topics.map(t => t.topic.id), ...ep.podcast.topics.map(t => t.topic.id)]);
+        const epCats = new Set(ep.podcast.categories.map(c => c.categoryId));
+        return ep.podcastId === "pod-tech" || ep.podcastId === "pod-culture" || epTopics.has("t-tech") || epTopics.has("t-culture") || epCats.has("cat-tech");
+      });
+    }
+    const notIn: string[] = query.where?.AND?.[1]?.AND?.[1]?.id?.notIn ?? [];
+    return pool.filter(ep => !notIn.includes(ep.id));
+  });
+
+  const app = express();
+  app.use("/api/v1", posthogRouter);
+  app.use("/api", posthogRouter);
+  const server = app.listen(0, "127.0.0.1");
+  await new Promise<void>(resolve => server.once("listening", resolve));
+  const { port } = server.address() as { port: number };
+  const base = `http://127.0.0.1:${port}`;
+  const token = jwt.sign({ id: "listener-1", email: "salika@example.com", roles: ["USER"] }, JWT_SECRET);
+
+  try {
+    for (const prefix of ["/api", "/api/v1"]) {
+      const guestRes = await fetch(`${base}${prefix}/recommendations/for-you?limit=3`);
+      assert.equal(guestRes.status, 200);
+      const guestData = (await guestRes.json()).data;
+
+      const userRes = await fetch(`${base}${prefix}/recommendations/for-you?limit=3`, {
+        headers: { authorization: `Bearer ${token}` },
+      });
+      assert.equal(userRes.status, 200);
+      const userData = (await userRes.json()).data;
+
+      const guestIds = guestData.items.map((item: any) => item.id);
+      const userIds = userData.items.map((item: any) => item.id);
+
+      assert.equal(guestData.source, "database");
+      assert.deepEqual(guestIds, ["ep-sport-hot-1", "ep-sport-hot-2", "ep-tech-new"]);
+
+      assert.equal(userData.source, "personalized");
+      assert.deepEqual(userIds, ["ep-tech-new", "ep-tech-similar", "ep-culture-new"]);
+      assert.notDeepEqual(userIds, guestIds);
+      assert.ok(!userIds.includes("ep-tech-old-done"), "Already listened episode must be excluded");
+      // Ensure internal scoring fields are stripped from public card payload
+      assert.equal(userData.items[0].podcast.categories, undefined);
+      assert.equal(userData.items[0].podcast.topics, undefined);
+    }
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
 });
 
 test("for-you respects disabled personalization and works anonymously", async () => {

@@ -5,15 +5,38 @@ import { sendSuccess, sendError } from "../../utils/response.js";
 import { AuthenticatedRequest } from "../../middlewares/auth.middleware.js";
 import { StudioBookingNeed, StudioBookingStatus } from "@prisma/client";
 
+const optionalTrimmedString = z.preprocess(
+  (v) => (v === null || v === "" ? undefined : typeof v === "string" ? v.trim() : v),
+  z.string().optional()
+);
+
+const optionalPositiveNumber = (max: number) =>
+  z.preprocess(
+    (v) => (v === null || v === "" || v === undefined ? undefined : v),
+    z.coerce.number().positive().max(max).optional()
+  );
+
+const optionalPositiveInt = (max: number) =>
+  z.preprocess(
+    (v) => (v === null || v === "" || v === undefined ? undefined : v),
+    z.coerce.number().int().positive().max(max).optional()
+  );
+
+const optionalNonNegativeInt = (max: number) =>
+  z.preprocess(
+    (v) => (v === null || v === "" || v === undefined ? undefined : v),
+    z.coerce.number().int().nonnegative().max(max).optional()
+  );
+
 const scheduledSessionSchema = z.object({
-  index: z.coerce.number().int().positive().optional(),
-  date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Format de date invalide (YYYY-MM-DD)"),
-  timeSlot: z.string().min(1, "Créneau horaire requis"),
-  durationHours: z.coerce.number().positive().max(24).optional(),
-  studioLocation: z.string().optional(),
-  room: z.string().optional(),
-  label: z.string().optional(),
-  notes: z.string().optional(),
+  index: optionalPositiveInt(100),
+  date: z.string().trim().regex(/^\d{4}-\d{2}-\d{2}$/, "Format de date invalide (YYYY-MM-DD)"),
+  timeSlot: z.string().trim().min(1, "Créneau horaire requis"),
+  durationHours: optionalPositiveNumber(24),
+  studioLocation: optionalTrimmedString,
+  room: optionalTrimmedString,
+  label: optionalTrimmedString,
+  notes: optionalTrimmedString,
 });
 
 function normalizeIncomingSessions(
@@ -26,33 +49,48 @@ function normalizeIncomingSessions(
   }));
 }
 
-const createBookingSchema = z.object({
+export const createBookingSchema = z.object({
   needType: z.nativeEnum(StudioBookingNeed),
-  offerId: z.string().optional(),
-  contactName: z.string().min(2, "Le nom du contact est obligatoire"),
-  podcastName: z.string().optional(),
-  company: z.string().optional(),
-  email: z.string().email("Adresse email invalide"),
-  phone: z.string().min(6, "Numéro de téléphone invalide"),
-  countryCode: z.string().default("+223"),
-  preferredDate: z.string().optional(),
-  timeSlot: z.string().optional(),
-  durationHours: z.coerce.number().positive().max(24).optional(),
-  scheduledSessions: z.array(scheduledSessionSchema).max(20).optional(),
-  participantsCount: z.coerce.number().int().positive().max(100).optional(),
-  studioLocation: z.string().optional(),
-  room: z.string().optional(),
-  shootingNeeds: z.string().optional(),
-  mediaFilesUrl: z.string().optional(),
-  targetDeadline: z.string().optional(),
-  expectedResult: z.string().optional(),
-  snippetsCount: z.coerce.number().int().nonnegative().max(100).optional(),
-  aspectRatios: z.array(z.string()).optional(),
-  subtitlesNeeded: z.boolean().optional(),
-  coachingGoal: z.string().optional(),
-  projectStage: z.string().optional(),
-  notes: z.string().optional(),
-  estimatedPrice: z.string().optional(),
+  offerId: optionalTrimmedString,
+  contactName: z.string().trim().min(2, "Le nom du contact est obligatoire"),
+  podcastName: optionalTrimmedString,
+  company: optionalTrimmedString,
+  email: z.string().trim().email("Adresse email invalide"),
+  phone: z.string().trim().min(6, "Numéro de téléphone invalide"),
+  countryCode: z.preprocess(
+    (v) => (v === null || v === "" || v === undefined ? "+223" : typeof v === "string" ? v.trim() : v),
+    z.string().default("+223")
+  ),
+  preferredDate: optionalTrimmedString,
+  timeSlot: optionalTrimmedString,
+  durationHours: optionalPositiveNumber(24),
+  scheduledSessions: z.preprocess(
+    (v) => (v === null ? undefined : v),
+    z.array(scheduledSessionSchema).max(20).optional()
+  ),
+  participantsCount: optionalPositiveInt(100),
+  studioLocation: optionalTrimmedString,
+  room: optionalTrimmedString,
+  shootingNeeds: optionalTrimmedString,
+  mediaFilesUrl: optionalTrimmedString,
+  targetDeadline: optionalTrimmedString,
+  expectedResult: optionalTrimmedString,
+  snippetsCount: optionalNonNegativeInt(100),
+  aspectRatios: z.preprocess(
+    (v) => (v === null ? undefined : v),
+    z.array(z.string()).optional()
+  ),
+  subtitlesNeeded: z.preprocess(
+    (v) => (v === null ? undefined : v),
+    z.boolean().optional()
+  ),
+  coachingGoal: optionalTrimmedString,
+  projectStage: optionalTrimmedString,
+  notes: optionalTrimmedString,
+  estimatedPrice: z.preprocess(
+    (v) => (v === null || v === "" ? undefined : typeof v === "number" ? String(v) : typeof v === "string" ? v.trim() : v),
+    z.string().optional()
+  ),
 });
 
 const rescheduleBookingSchema = z.object({

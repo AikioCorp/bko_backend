@@ -1483,7 +1483,7 @@ export class StudioBookingService {
         reference,
         userId: userId || null,
         needType: input.needType,
-        offerId: isVisit ? null : input.offerId || null,
+        offerId: isVisit ? null : selectedOffer?.id || null,
         contactName: input.contactName.trim(),
         podcastName: input.podcastName?.trim() || null,
         company: input.company?.trim() || null,

@@ -350,6 +350,7 @@ router.get("/admin/reports", authenticateToken, requirePermission("moderation.vi
 router.patch("/admin/reports/:id", authenticateToken, requirePermission("moderation.edit"), AdminConsoleController.handleReport);
 router.get("/admin/users", authenticateToken, requirePermission("users.view"), AdminConsoleController.listUsers);
 router.post("/admin/users", authenticateToken, requirePermission("users.create"), AdminConsoleController.createUser);
+router.get("/admin/users/search", authenticateToken, requireAnyPermission("users.view", "catalog.view", "catalog.edit"), AdminConsoleController.searchUsers);
 router.get("/admin/users/:id/360", authenticateToken, requirePermission("users.view"), AdminConsoleController.getUser360);
 router.get("/admin/users/:id", authenticateToken, requirePermission("users.view"), AdminConsoleController.getUser360);
 router.put("/admin/users/:id/roles", authenticateToken, requirePermission("users.edit"), AdminConsoleController.setUserRoles);
@@ -370,7 +371,8 @@ router.get("/admin/podcasts/:id/members", authenticateToken, requirePermission("
 router.post("/admin/podcasts/:id/members", authenticateToken, requirePermission("catalog.edit"), AdminConsoleController.addPodcastMember);
 router.patch("/admin/podcasts/:id/members/:userId", authenticateToken, requirePermission("catalog.edit"), AdminConsoleController.updatePodcastMemberRole);
 router.delete("/admin/podcasts/:id/members/:userId", authenticateToken, requirePermission("catalog.edit"), AdminConsoleController.removePodcastMember);
-router.get("/admin/users/search", authenticateToken, requirePermission("users.view"), AdminConsoleController.searchUsers);
+router.post("/admin/podcasts/:id/transfer-ownership", authenticateToken, requirePermission("catalog.edit"), AdminConsoleController.transferPodcastOwnership);
+
 router.get("/admin/access", authenticateToken, AdminConsoleController.myAccess);
 router.get("/admin/permissions", authenticateToken, requirePermission("roles.view"), AdminConsoleController.permissionsCatalog);
 router.get("/admin/roles", authenticateToken, requirePermission("roles.view"), AdminConsoleController.listRoles);
@@ -490,6 +492,7 @@ router.post("/creator/podcasts/:podcastId/members", authenticateToken, CreatorMa
 router.get("/creator/users/search", authenticateToken, CreatorManageController.searchUsers);
 router.patch("/creator/podcasts/:podcastId/members/:userId", authenticateToken, CreatorManageController.updateMember);
 router.delete("/creator/podcasts/:podcastId/members/:userId", authenticateToken, CreatorManageController.removeMember);
+router.post("/creator/podcasts/:podcastId/transfer-ownership", authenticateToken, CreatorManageController.transferOwnership);
 router.get("/creator/podcasts/:podcastId/invitations", authenticateToken, CreatorManageController.listInvitations);
 router.delete("/creator/podcasts/:podcastId/invitations/:invitationId", authenticateToken, CreatorManageController.revokeInvitation);
 router.post("/invitations/accept", authenticateToken, accountLimiter(10), CreatorManageController.acceptInvitation);

@@ -129,22 +129,66 @@ export class RecommendationController {
   }
 
   /**
-   * POST /api/v1/recommendations/feedback
-   * Retours explicites : pas intéressé, masquer l'émission, exclure d'une écoute
+   * POST /api/recommendations/feedback & POST /api/v1/recommendations/feedback
+   * Retours explicites : pas intéressé, masquer l'émission, exclure d'une écoute.
+   * Accepte les deux formats :
+   * - { episodeId, podcastId?, action: "NOT_INTERESTED" | "HIDE_PODCAST" | "EXCLUDE_FROM_PROFILE" }
+   * - { targetType: "EPISODE" | "PODCAST", targetId, action }
    */
   static async postFeedback(req: AuthenticatedRequest, res: Response) {
     try {
       if (!req.user) return sendError(res, "Authentification requise", "UNAUTHORIZED", 401);
-      const { targetType, targetId, action } = req.body;
-      if (!targetType || !targetId || !action) {
-        return sendError(res, "targetType, targetId et action requis", "BAD_REQUEST", 400);
+      const {
+        targetType: rawTargetType,
+        targetId: rawTargetId,
+        episodeId,
+        podcastId,
+        action: rawAction,
+      } = req.body ?? {};
+
+      const allowedActions = ["NOT_INTERESTED", "HIDE_PODCAST", "EXCLUDE_FROM_PROFILE"] as const;
+      const action = (rawAction || (episodeId ? "NOT_INTERESTED" : undefined)) as
+        | "NOT_INTERESTED"
+        | "HIDE_PODCAST"
+        | "EXCLUDE_FROM_PROFILE"
+        | undefined;
+
+      if (!action || !allowedActions.includes(action)) {
+        return sendError(
+          res,
+          "action invalide. Valeurs acceptées : NOT_INTERESTED, HIDE_PODCAST, EXCLUDE_FROM_PROFILE",
+          "BAD_REQUEST",
+          400
+        );
+      }
+
+      let targetType: "EPISODE" | "PODCAST" | undefined =
+        rawTargetType === "EPISODE" || rawTargetType === "PODCAST" ? rawTargetType : undefined;
+      let targetId: string | undefined = typeof rawTargetId === "string" && rawTargetId.trim() ? rawTargetId.trim() : undefined;
+
+      if (!targetType || !targetId) {
+        if (action === "HIDE_PODCAST" && typeof podcastId === "string" && podcastId.trim()) {
+          targetType = "PODCAST";
+          targetId = podcastId.trim();
+        } else if (typeof episodeId === "string" && episodeId.trim()) {
+          targetType = "EPISODE";
+          targetId = episodeId.trim();
+        } else if (typeof podcastId === "string" && podcastId.trim()) {
+          targetType = "PODCAST";
+          targetId = podcastId.trim();
+        }
+      }
+
+      if (!targetType || !targetId) {
+        return sendError(res, "episodeId (ou targetType + targetId) et action requis", "BAD_REQUEST", 400);
       }
 
       const result = await UserProfileService.recordFeedback(
         req.user.id,
         targetType,
         targetId,
-        action
+        action,
+        { podcastId: typeof podcastId === "string" && podcastId.trim() ? podcastId.trim() : undefined }
       );
       PersonalizationEngineService.invalidateUserCache(req.user.id);
       return sendSuccess(res, result, "Préférence prise en compte");

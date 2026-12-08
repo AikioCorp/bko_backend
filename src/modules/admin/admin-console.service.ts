@@ -830,10 +830,22 @@ export class AdminConsoleService {
       if (owners <= 1) throw new Error("CANNOT_REMOVE_OWNER");
     }
 
-    const updated = await prisma.podcastMember.update({
-      where: { podcastId_userId: { podcastId, userId: targetUserId } },
-      data: { role },
-      include: { user: { select: { id: true, fullName: true, email: true, avatar: true } }, podcast: { select: { id: true, name: true } } },
+    const updated = await prisma.$transaction(async (tx) => {
+      const m = await tx.podcastMember.update({
+        where: { podcastId_userId: { podcastId, userId: targetUserId } },
+        data: { role },
+        include: {
+          user: { select: { id: true, fullName: true, email: true, avatar: true } },
+          podcast: { select: { id: true, name: true, ownershipStatus: true } },
+        },
+      });
+      if (role === "OWNER" && m.podcast.ownershipStatus === "UNCLAIMED") {
+        await tx.podcast.update({
+          where: { id: podcastId },
+          data: { ownershipStatus: "CLAIMED" },
+        });
+      }
+      return m;
     });
 
     await AuditService.logAction({
@@ -846,13 +858,17 @@ export class AdminConsoleService {
     });
 
     const roleLabels: Record<string, string> = { OWNER: "propriétaire", ADMIN: "administrateur", EDITOR: "éditeur", ANALYST: "analyste" };
-    await NotificationService.notify([targetUserId], {
-      type: "TEAM_ROLE_CHANGED",
-      title: `Votre rôle a changé : ${updated.podcast.name}`,
-      body: `Vous êtes maintenant ${roleLabels[role] || role} de ce podcast.`,
-      link: `/studio/podcasts/${podcastId}`,
-      actionLabel: "Ouvrir l’émission",
-    }, { email: true });
+    try {
+      await NotificationService.notify([targetUserId], {
+        type: "TEAM_ROLE_CHANGED",
+        title: `Votre rôle a changé : ${updated.podcast.name}`,
+        body: `Vous êtes maintenant ${roleLabels[role] || role} de ce podcast.`,
+        link: `/studio/podcasts/${podcastId}`,
+        actionLabel: "Ouvrir l’émission",
+      }, { email: true });
+    } catch (err) {
+      console.error("[admin-console] Notification updatePodcastMemberRole failed:", err);
+    }
 
     return updated;
   }
@@ -886,6 +902,21 @@ export class AdminConsoleService {
     }, { email: true });
 
     return { success: true, message: "Membre retiré de l'équipe avec succès." };
+  }
+
+  static async transferPodcastOwnership(
+    actorId: string,
+    podcastId: string,
+    input: {
+      newOwnerUserId?: string;
+      userId?: string;
+      email?: string;
+      newOwnerEmail?: string;
+      previousOwnerRole?: "ADMIN" | "EDITOR" | "ANALYST" | "REMOVE";
+    },
+    ip?: string
+  ) {
+    return PodcastTeamService.transferOwnership(actorId, podcastId, input, true, ip);
   }
 
   // ───────────────────────── STOCKAGE & JOBS ─────────────────────────

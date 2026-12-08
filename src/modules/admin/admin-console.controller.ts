@@ -43,6 +43,10 @@ const KNOWN: Record<string, [number, string]> = {
   PASSWORD_TOO_SHORT: [400, "Le mot de passe doit contenir au moins 8 caractères"],
   PLAN_NOT_FOUND: [404, "Formule d'abonnement introuvable"],
   SUBSCRIPTION_NOT_FOUND: [404, "Abonnement introuvable"],
+  USER_SUSPENDED: [403, "Ce compte utilisateur est actuellement suspendu"],
+  MEMBER_ALREADY_EXISTS_WITH_ROLE: [409, "Cet utilisateur fait déjà partie de l'équipe avec un rôle différent. Modifiez son rôle directement."],
+  CANNOT_REMOVE_OWNER: [409, "Un podcast doit toujours conserver au moins un propriétaire"],
+  CANNOT_TRANSFER_TO_SELF: [400, "Vous êtes déjà propriétaire de ce podcast"],
 };
 
 function fail(res: Response, error: unknown) {
@@ -444,6 +448,33 @@ export class AdminConsoleController {
         res,
         await AdminConsoleService.removePodcastMember(actor(req).id, idParam(req), req.params.userId, req.ip)
       );
+    } catch (e) {
+      return fail(res, e);
+    }
+  }
+
+  static async transferPodcastOwnership(req: AuthenticatedRequest, res: Response) {
+    try {
+      const b = z
+        .object({
+          newOwnerUserId: z.string().min(1).max(64).optional(),
+          userId: z.string().min(1).max(64).optional(),
+          email: z.string().trim().email().optional(),
+          newOwnerEmail: z.string().trim().email().optional(),
+          previousOwnerRole: z.enum(["ADMIN", "EDITOR", "ANALYST", "REMOVE"]).default("ADMIN"),
+        })
+        .refine((d) => d.newOwnerUserId || d.userId || d.email || d.newOwnerEmail, {
+          message: "newOwnerUserId, userId ou email requis",
+        })
+        .parse(req.body);
+
+      const result = await AdminConsoleService.transferPodcastOwnership(
+        actor(req).id,
+        idParam(req),
+        b,
+        req.ip
+      );
+      return sendSuccess(res, result);
     } catch (e) {
       return fail(res, e);
     }

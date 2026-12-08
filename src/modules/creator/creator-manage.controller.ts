@@ -8,6 +8,7 @@ import { AuthenticatedRequest } from "../../middlewares/auth.middleware.js";
 
 // Erreurs métier → (code HTTP, message). Tout le reste est une 500 générique.
 const KNOWN: Record<string, [number, string]> = {
+  NOT_FOUND: [404, "Podcast introuvable"],
   FORBIDDEN: [403, "Vous n'avez pas les droits nécessaires sur ce podcast"],
   EPISODE_NOT_FOUND: [404, "Épisode introuvable"],
   SEASON_NOT_FOUND: [404, "Saison introuvable"],
@@ -23,6 +24,7 @@ const KNOWN: Record<string, [number, string]> = {
   MEMBER_ALREADY_EXISTS_WITH_ROLE: [409, "Cet utilisateur fait déjà partie de l'équipe avec un rôle différent. Modifiez son rôle directement."],
   CANNOT_REMOVE_OWNER: [409, "Un podcast doit toujours conserver au moins un propriétaire"],
   CANNOT_EDIT_SELF: [400, "Vous ne pouvez pas modifier votre propre rôle"],
+  CANNOT_TRANSFER_TO_SELF: [400, "Vous êtes déjà propriétaire de ce podcast"],
   INVITATION_NOT_FOUND: [404, "Invitation introuvable"],
   INVITATION_INVALID: [400, "Invitation invalide ou expirée"],
   INVITATION_EMAIL_MISMATCH: [403, "Cette invitation est destinée à une autre adresse email"],
@@ -39,6 +41,8 @@ function fail(res: Response, error: unknown) {
 
 const id = z.string().min(1).max(64);
 const uid = (req: AuthenticatedRequest) => req.user!.id;
+const isStaffAdmin = (req: AuthenticatedRequest) =>
+  (req.user?.roles ?? []).some((r) => ["ADMIN", "SUPER_ADMIN"].includes(r.toUpperCase()));
 const param = (req: AuthenticatedRequest, name: string) => id.parse(req.params[name]);
 const roleEnum = z.enum(["OWNER", "ADMIN", "EDITOR", "ANALYST"]);
 
@@ -119,12 +123,12 @@ export class CreatorManageController {
     const b = z
       .object({
         userId: id.optional(),
-        email: z.string().email().optional(),
+        email: z.string().trim().email().optional(),
         role: roleEnum,
       })
       .refine((d) => d.userId || d.email, { message: "userId ou email requis" })
       .parse(req.body);
-    return PodcastTeamService.directAddMember(uid(req), param(req, "podcastId"), b as any, false, req.ip);
+    return PodcastTeamService.directAddMember(uid(req), param(req, "podcastId"), b as any, isStaffAdmin(req), req.ip);
   }, 201);
 
   static searchUsers = run(async (req) => {
@@ -134,9 +138,24 @@ export class CreatorManageController {
 
   static updateMember = run((req) => {
     const b = z.object({ role: roleEnum }).parse(req.body);
-    return PodcastTeamService.updateMemberRole(uid(req), param(req, "podcastId"), param(req, "userId"), b.role);
+    return PodcastTeamService.updateMemberRole(uid(req), param(req, "podcastId"), param(req, "userId"), b.role, isStaffAdmin(req));
   });
   static removeMember = run((req) => PodcastTeamService.removeMember(uid(req), param(req, "podcastId"), param(req, "userId")));
+  static transferOwnership = run((req) => {
+    const b = z
+      .object({
+        newOwnerUserId: id.optional(),
+        userId: id.optional(),
+        email: z.string().trim().email().optional(),
+        newOwnerEmail: z.string().trim().email().optional(),
+        previousOwnerRole: z.enum(["ADMIN", "EDITOR", "ANALYST", "REMOVE"]).default("ADMIN"),
+      })
+      .refine((d) => d.newOwnerUserId || d.userId || d.email || d.newOwnerEmail, {
+        message: "newOwnerUserId, userId ou email requis",
+      })
+      .parse(req.body);
+    return PodcastTeamService.transferOwnership(uid(req), param(req, "podcastId"), b, isStaffAdmin(req), req.ip);
+  });
   static listInvitations = run((req) => PodcastTeamService.listInvitations(uid(req), param(req, "podcastId")));
   static revokeInvitation = run((req) => PodcastTeamService.revokeInvitation(uid(req), param(req, "podcastId"), param(req, "invitationId")));
   static acceptInvitation = run((req) => {

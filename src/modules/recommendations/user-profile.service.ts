@@ -75,9 +75,20 @@ export class UserProfileService {
       }),
     ]);
 
-    // 3. Retours négatifs à exclure
+    // 3. Retours négatifs à exclure et pénaliser dans le profil
     const negativeFeedback = await prisma.userContentFeedback.findMany({
       where: { userId },
+      include: {
+        episode: {
+          include: {
+            podcast: { include: { categories: true, topics: true } },
+            topics: true,
+          },
+        },
+        podcast: {
+          include: { categories: true, topics: true },
+        },
+      },
     });
     const excludedEpisodes = new Set<string>();
     const excludedPodcasts = new Set<string>();
@@ -220,6 +231,28 @@ export class UserProfileService {
       }
     }
 
+    // Pénalités issues des retours négatifs explicites ("Pas intéressé", "Masquer")
+    for (const fb of negativeFeedback) {
+      if (fb.action === "NOT_INTERESTED") {
+        fb.episode?.topics?.forEach((t) => {
+          topicScores[t.topicId] = (topicScores[t.topicId] || 0) - 2.0;
+        });
+        fb.episode?.podcast?.topics?.forEach((t) => {
+          topicScores[t.topicId] = (topicScores[t.topicId] || 0) - 1.5;
+        });
+        fb.episode?.podcast?.categories?.forEach((c) => {
+          categoryScores[c.categoryId] = (categoryScores[c.categoryId] || 0) - 1.5;
+        });
+      } else if (fb.action === "HIDE_PODCAST") {
+        fb.podcast?.topics?.forEach((t) => {
+          topicScores[t.topicId] = (topicScores[t.topicId] || 0) - 2.5;
+        });
+        fb.podcast?.categories?.forEach((c) => {
+          categoryScores[c.categoryId] = (categoryScores[c.categoryId] || 0) - 2.0;
+        });
+      }
+    }
+
     // Détermination de la variante d'expérimentation stable (hachage de userId)
     const hash = UserProfileService.hashUserId(userId);
     const experimentVariant = hash % 2 === 0 ? "control" : "variant_hybrid_v1";
@@ -290,30 +323,40 @@ export class UserProfileService {
     userId: string,
     targetType: "EPISODE" | "PODCAST",
     targetId: string,
-    action: "NOT_INTERESTED" | "HIDE_PODCAST" | "EXCLUDE_FROM_PROFILE"
+    action: "NOT_INTERESTED" | "HIDE_PODCAST" | "EXCLUDE_FROM_PROFILE",
+    extra?: { podcastId?: string }
   ) {
-    const podcastId = targetType === "PODCAST" ? targetId : undefined;
+    let podcastId = targetType === "PODCAST" ? targetId : extra?.podcastId;
     const episodeId = targetType === "EPISODE" ? targetId : undefined;
 
-    const res = await prisma.userContentFeedback.upsert({
+    if (targetType === "EPISODE" && episodeId && !podcastId) {
+      const ep = await Promise.resolve()
+        .then(() => prisma.episode.findUnique({ where: { id: episodeId }, select: { podcastId: true } }))
+        .catch(() => null);
+      if (ep?.podcastId) podcastId = ep.podcastId;
+    }
+
+    const existing = await prisma.userContentFeedback.findFirst({
       where: {
-        userId_targetType_podcastId_episodeId_action: {
-          userId,
-          targetType,
-          podcastId: podcastId || "",
-          episodeId: episodeId || "",
-          action,
-        },
-      },
-      update: {},
-      create: {
         userId,
         targetType,
-        podcastId,
-        episodeId,
+        podcastId: podcastId ?? null,
+        episodeId: episodeId ?? null,
         action,
       },
     });
+
+    const res = existing
+      ? existing
+      : await prisma.userContentFeedback.create({
+          data: {
+            userId,
+            targetType,
+            podcastId: podcastId ?? null,
+            episodeId: episodeId ?? null,
+            action,
+          },
+        });
 
     // Invalider immédiatement le profil d'intérêt
     await this.invalidateProfile(userId);
