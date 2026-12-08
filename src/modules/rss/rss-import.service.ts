@@ -1,6 +1,7 @@
 import { prisma } from "../../config/prisma.js";
 import { SsrfProtectionService } from "../../services/ssrf-protection.service.js";
 import { RssParserService } from "./rss-parser.service.js";
+import { resolveRssFeedUrl } from "./rss-resolve-url.js";
 import { MarketAccessService } from "../../services/market-access.service.js";
 
 export class RssImportService {
@@ -21,13 +22,16 @@ export class RssImportService {
       }
     }
 
-    const validatedUrl = await SsrfProtectionService.validateUrl(feedUrl);
+    const { feedUrl: resolvedUrl, resolvedFromApple } = await resolveRssFeedUrl(feedUrl);
+    const validatedUrl = await SsrfProtectionService.validateUrl(resolvedUrl);
     const { text } = await SsrfProtectionService.safeFetch(validatedUrl);
     const parsed = RssParserService.parseXml(text);
 
     return {
       podcastId: podcastId || null,
       feedUrl: validatedUrl,
+      resolvedFeedUrl: validatedUrl,
+      resolvedFromApple,
       title: parsed.title,
       description: parsed.description,
       image: parsed.image,
@@ -61,7 +65,8 @@ export class RssImportService {
     const canImport = await MarketAccessService.canImportRss(podcast.countryId, creatorProfile?.id);
     if (!canImport) throw new Error("MARKET_RSS_IMPORT_DISABLED");
 
-    const validatedUrl = await SsrfProtectionService.validateUrl(feedUrl);
+    const { feedUrl: resolvedUrl, resolvedFromApple } = await resolveRssFeedUrl(feedUrl);
+    const validatedUrl = await SsrfProtectionService.validateUrl(resolvedUrl);
 
     // Créer ou mettre à jour le flux RssFeed avec autoSync et réglages d'import
     const rssFeed = await prisma.rssFeed.upsert({
@@ -100,6 +105,9 @@ export class RssImportService {
 
     return {
       rssFeedId: rssFeed.id,
+      feedUrl: validatedUrl,
+      resolvedFeedUrl: validatedUrl,
+      resolvedFromApple,
       syncStatus: "RUNNING",
       message: "Flux RSS connecté. Importation placée en file d'attente.",
     };

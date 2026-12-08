@@ -1,6 +1,8 @@
 import { Request, Response } from "express";
 import { RssParserService } from "../rss/rss-parser.service.js";
-import { RssUrlService } from "../rss/rss-url.service.js";
+import { resolveRssFeedUrl } from "../rss/rss-resolve-url.js";
+import { RssImportError, describeRssError } from "../rss/rss-errors.js";
+import { RssUrlError } from "../rss/rss-url.service.js";
 import { prisma } from "../../config/prisma.js";
 import { parseImportSettings } from "../rss/rss-import-settings.js";
 import { SsrfProtectionService } from "../../services/ssrf-protection.service.js";
@@ -15,7 +17,7 @@ export class AdminRssController {
       const { url } = req.body;
       if (!url) return sendError(res, "L'URL du flux RSS est requise.");
 
-      const normalizedUrl = RssUrlService.normalize(url);
+      const { feedUrl: normalizedUrl, resolvedFromApple } = await resolveRssFeedUrl(url);
 
       // Verify if already mapped
       const existingRss = await prisma.rssFeed.findFirst({
@@ -30,6 +32,8 @@ export class AdminRssController {
       const parsed = RssParserService.parseXml(xmlText);
 
       return sendSuccess(res, {
+        resolvedFeedUrl: normalizedUrl,
+        resolvedFromApple,
         preview: {
           title: parsed.title,
           description: parsed.description,
@@ -50,6 +54,10 @@ export class AdminRssController {
       });
 
     } catch (e: any) {
+      if (e instanceof RssImportError || e instanceof RssUrlError) {
+        const info = describeRssError(e);
+        return sendError(res, info.message, info.httpStatus);
+      }
       return sendError(res, "Erreur lors de l'analyse du flux: " + e.message);
     }
   }
@@ -60,7 +68,7 @@ export class AdminRssController {
 
       if (!url || !name) return sendError(res, "L'URL et le nom sont requis.");
 
-      const normalizedUrl = RssUrlService.normalize(url);
+      const { feedUrl: normalizedUrl, resolvedFromApple } = await resolveRssFeedUrl(url);
 
       // check if it exists
       const existingRss = await prisma.rssFeed.findFirst({ where: { url: normalizedUrl } });
@@ -122,10 +130,16 @@ export class AdminRssController {
 
       return sendSuccess(res, {
         operationId: rssFeed.id,
-        podcastId: podcast.id
+        podcastId: podcast.id,
+        resolvedFeedUrl: normalizedUrl,
+        resolvedFromApple
       }, null, 202);
 
     } catch (e: any) {
+      if (e instanceof RssImportError || e instanceof RssUrlError) {
+        const info = describeRssError(e);
+        return sendError(res, info.message, info.httpStatus);
+      }
       return sendError(res, e.message);
     }
   }
