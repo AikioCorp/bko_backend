@@ -11,6 +11,7 @@ import { UserController } from "../../modules/users/user.controller.js";
 import { InteractionController } from "../../modules/interactions/interaction.controller.js";
 import { PlaylistController } from "../../modules/playlists/playlist.controller.js";
 import { DownloadController } from "../../modules/downloads/download.controller.js";
+import { downloadRouter } from "../../modules/downloads/download.routes.js";
 import { PodcastController } from "../../modules/podcasts/podcast.controller.js";
 import { EpisodeController } from "../../modules/episodes/episode.controller.js";
 import { SearchController } from "../../modules/search/search.controller.js";
@@ -535,6 +536,7 @@ router.post("/playlists/:id/items", authenticateToken, PlaylistController.addIte
 router.delete("/playlists/:id/items/:episodeId", authenticateToken, PlaylistController.removeItemFromPlaylist);
 
 // --- TÉLÉCHARGEMENTS & SYNCHRONISATION APPAREILS ---
+router.use(downloadRouter);
 router.post("/downloads/device-sync", authenticateToken, DownloadController.syncDevice);
 router.get("/downloads/device-status", authenticateToken, DownloadController.getDeviceStatus);
 router.post("/downloads/remote-queue", authenticateToken, DownloadController.queueRemoteDownload);

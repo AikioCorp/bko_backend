@@ -9,6 +9,7 @@ import routesV1 from "./routes/v1/index.js";
 import { posthogRouter } from "./modules/recommendations/posthog.routes.js";
 import { studioRouter } from "./modules/studio/studio.routes.js";
 import { notificationRouter } from "./modules/notifications/notification.routes.js";
+import { downloadRouter } from "./modules/downloads/download.routes.js";
 import { PermissionService } from "./services/permission.service.js";
 
 dotenv.config();
@@ -79,6 +80,7 @@ app.use("/api/v1", limiter, routesV1);
 app.use("/api", limiter, posthogRouter);
 app.use("/api", limiter, studioRouter);
 app.use("/api", limiter, notificationRouter);
+app.use("/api", limiter, downloadRouter);
 
 // Error Handling fallback
 app.use((err: any, req: express.Request, res: express.Response, next: express.NextFunction) => {

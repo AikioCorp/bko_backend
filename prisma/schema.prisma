@@ -356,6 +356,10 @@ model User {
   creatorTips         CreatorTip[]
   giftPassesBought    GiftPass[]       @relation("GiftBuyer")
   giftPassesRedeemed  GiftPass[]       @relation("GiftRedeemer")
+
+  // Téléchargement à distance (Web -> Téléphone) & Smart Téléchargement
+  remoteDownloadRequests RemoteDownloadRequest[]
+  downloadSettings       UserDownloadSettings?
 }
 
 model Role {
@@ -810,8 +814,9 @@ model Episode {
   updatedAt   DateTime      @updatedAt
   EpisodeLike EpisodeLike[]
   Comment     Comment[]
-  paymentTransactions PaymentTransaction[]
-  creatorTips         CreatorTip[]
+  paymentTransactions    PaymentTransaction[]
+  creatorTips            CreatorTip[]
+  remoteDownloadRequests RemoteDownloadRequest[]
 
   @@unique([podcastId, slug])
   @@index([publishedAt])
@@ -2235,5 +2240,45 @@ model GiftPass {
 
   @@index([status, createdAt])
 }
+
+// ======================================================
+// TÉLÉCHARGEMENT À DISTANCE (WEB → TÉLÉPHONE) & SMART TÉLÉCHARGEMENT
+// ======================================================
+
+enum RemoteDownloadStatus {
+  PENDING
+  COMPLETED
+  CANCELLED
+}
+
+model RemoteDownloadRequest {
+  id            String               @id @default(cuid())
+  userId        String
+  user          User                 @relation(fields: [userId], references: [id], onDelete: Cascade)
+  episodeId     String
+  episode       Episode              @relation(fields: [episodeId], references: [id], onDelete: Cascade)
+  status        RemoteDownloadStatus @default(PENDING)
+  requestedFrom String               @default("WEB")
+  createdAt     DateTime             @default(now())
+  updatedAt     DateTime             @updatedAt
+  completedAt   DateTime?
+
+  @@unique([userId, episodeId])
+  @@index([userId, status, createdAt])
+  @@index([episodeId])
+}
+
+model UserDownloadSettings {
+  id                    String   @id @default(cuid())
+  userId                String   @unique
+  user                  User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  smartDownloadsEnabled Boolean  @default(false)
+  wifiOnly              Boolean  @default(true)
+  autoDeletePlayed      Boolean  @default(true)
+  maxEpisodesPerShow    Int      @default(2)
+  createdAt             DateTime @default(now())
+  updatedAt             DateTime @updatedAt
+}
+
 
 
