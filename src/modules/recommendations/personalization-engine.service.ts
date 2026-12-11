@@ -406,8 +406,33 @@ export class PersonalizationEngineService {
       sections.push({ id, slug, title, subtitle, type: "EPISODE_ROW", sourceMode: "AUTOMATIC",
         position: sectionPos++, isFixedPlacement: false, priority: 50, items: [] });
     }
-    const automatic = sections.filter(section => sectionTitles[section.slug] &&
-      Object.prototype.hasOwnProperty.call(sectionAliases, section.id));
+    // Auto-generate a section for every active language with content (e.g. Soninké, Peul, English...)
+    const activeLanguages = await prisma.language.findMany({
+      where: { isActive: true, code: { notIn: ["bm", "fr"] } },
+      select: { code: true, name: true, nativeName: true },
+    });
+    for (const lang of activeLanguages) {
+      const code = lang.code.toLowerCase();
+      const slug = `lang-${code}`;
+      if (sections.some(section => section.slug === slug)) continue;
+      const label = code === "en" ? "English" : lang.name || lang.nativeName || code.toUpperCase();
+      sections.push({
+        id: `section_lang_${code}`,
+        slug,
+        title: `Sélection en ${label}`,
+        subtitle: `Épisodes ou émissions déclarés en ${label}`,
+        type: "EPISODE_ROW",
+        sourceMode: "AUTOMATIC",
+        position: sectionPos++,
+        isFixedPlacement: false,
+        priority: 48,
+        items: [],
+      });
+    }
+    const automatic = sections.filter(section =>
+      (sectionTitles[section.slug] && Object.prototype.hasOwnProperty.call(sectionAliases, section.id)) ||
+      (section.slug.startsWith("lang-") && section.slug !== "lang-selection")
+    );
     for (let index = 0; index < automatic.length; index += 4) {
       await Promise.all(automatic.slice(index, index + 4).map(async section => {
         const details = await this.getSectionDetails(section.slug, {
@@ -840,7 +865,15 @@ export class PersonalizationEngineService {
     }
 
     const slug = sectionAliases[key] || key;
-    const definition = sectionTitles[slug];
+    let definition = sectionTitles[slug];
+    if (!definition && slug.startsWith("lang-") && slug !== "lang-selection") {
+      const code = slug.slice(5).trim().toLowerCase();
+      const langRow = code ? await prisma.language.findUnique({ where: { code }, select: { name: true, nativeName: true } }) : null;
+      if (langRow) {
+        const label = code === "en" ? "English" : langRow.name || langRow.nativeName || code.toUpperCase();
+        definition = [`Sélection en ${label}`, `Épisodes ou émissions déclarés en ${label}`];
+      }
+    }
     if (definition) {
       let target: "EPISODE" | "PODCAST" = "EPISODE";
       let entities: any[] = [];

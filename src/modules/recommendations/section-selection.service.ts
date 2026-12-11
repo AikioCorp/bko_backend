@@ -88,7 +88,16 @@ export class SectionSelectionService {
         ids = [...new Set(selected.map(item => item.episodeId).filter((id): id is string => Boolean(id)))];
         where = { AND: [base, { id: { in: ids } }] }; break;
       }
-      default: return null;
+      default: {
+        if (slug.startsWith('lang-') && slug !== 'lang-selection') {
+          const code = slug.slice(5).trim().toLowerCase();
+          if (code) {
+            where = { AND: [base, { OR: [{ languageCode: code }, { podcast: { primaryLanguageCode: code } }] }] };
+            break;
+          }
+        }
+        return null;
+      }
     }
     return { target, where, ids };
   }
