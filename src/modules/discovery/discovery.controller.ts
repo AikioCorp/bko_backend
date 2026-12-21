@@ -3,6 +3,7 @@ import { DiscoveryService } from "./discovery.service.js";
 import { HeroService } from "./hero.service.js";
 import { sendSuccess, sendError } from "../../utils/response.js";
 import { prisma } from "../../config/prisma.js";
+import { sanitizeEpisodeOutput, sanitizeHeroSlideOutput } from "../../utils/text.js";
 
 export class DiscoveryController {
   static async getExplore(req: Request, res: Response) {
@@ -37,18 +38,21 @@ distinct: ['podcastId'],
       
       // Slides de la bannière : adaptées à l'utilisateur (si connecté)
       const userId = (req as any).user?.id;
+      const cleanLatestEpisodes = latestEpisodes.map((ep) => sanitizeEpisodeOutput(ep));
       let heroSlides: any[] = [];
       try {
-        heroSlides = await HeroService.build(userId, latestEpisodes, trending);
+        heroSlides = (await HeroService.build(userId, cleanLatestEpisodes, trending)).map((s) =>
+          sanitizeHeroSlideOutput(s)
+        );
       } catch (e) {
         heroSlides = [];
       }
-      const heroEpisode = heroSlides[0]?.episode || (latestEpisodes.length > 0 ? latestEpisodes[0] : null);
+      const heroEpisode = heroSlides[0]?.episode || (cleanLatestEpisodes.length > 0 ? cleanLatestEpisodes[0] : null);
 
       return sendSuccess(res, {
         sections,
         trending,
-        latestEpisodes,
+        latestEpisodes: cleanLatestEpisodes,
         heroEpisode,
         heroSlides,
         categoryShelves,

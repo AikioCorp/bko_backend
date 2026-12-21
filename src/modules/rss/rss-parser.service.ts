@@ -1,5 +1,6 @@
 import crypto from "crypto";
 import { XMLParser } from "fast-xml-parser";
+import { cleanDisplayTitle, decodeHtmlEntities } from "../../utils/text.js";
 
 export interface ParsedRssItem {
   guid: string;
@@ -77,9 +78,9 @@ export class RssParserService {
    * Analyse un flux Atom (spécialement adapté pour YouTube)
    */
   private static parseAtomFeed(feed: any): ParsedRssFeed {
-    const channelTitle = this.cleanText(feed.title || "Chaîne YouTube");
+    const channelTitle = this.cleanText(feed.title || "Chaîne YouTube", true);
     const channelAuthor = typeof feed.author?.name === "string" 
-      ? this.cleanText(feed.author.name) 
+      ? this.cleanText(feed.author.name, true) 
       : (typeof feed["yt:channelId"] === "string" ? "YouTube" : null);
 
     const channelId = feed["yt:channelId"] || (feed.id ? String(feed.id).replace(/^yt:channel:/, "") : undefined);
@@ -92,7 +93,7 @@ export class RssParserService {
       const videoId = entry["yt:videoId"] || (entry.id ? String(entry.id).replace(/^yt:video:/, "") : null);
       if (!videoId) continue; // Ignorer les entrées sans identifiant vidéo
 
-      const entryTitle = this.cleanText(entry.title || "Vidéo sans titre");
+      const entryTitle = this.cleanText(entry.title || "Vidéo sans titre", true);
       const mediaGroup = entry["media:group"] || {};
       const desc = this.cleanText(mediaGroup["media:description"] || entry.summary || entry.content || "");
       
@@ -153,10 +154,10 @@ export class RssParserService {
    * Analyse un flux RSS 2.0 audio/vidéo classique
    */
   private static parseRssChannel(channel: any): ParsedRssFeed {
-    const channelTitle = this.cleanText(channel.title || "Podcast RSS");
+    const channelTitle = this.cleanText(channel.title || "Podcast RSS", true);
     const channelDesc = this.cleanText(channel.description || "");
     const channelImage = channel["itunes:image"]?.["@_href"] || channel.image?.url || null;
-    const channelAuthor = this.cleanText(channel["itunes:author"] || channel.managingEditor || "");
+    const channelAuthor = this.cleanText(channel["itunes:author"] || channel.managingEditor || "", true);
     const channelLang = channel.language ? String(channel.language).trim().toLowerCase().slice(0, 2) : "fr";
     const channelLink = typeof channel.link === "string" ? channel.link.trim() : null;
 
@@ -168,7 +169,7 @@ export class RssParserService {
       const encUrl = enclosure?.["@_url"]?.trim();
       if (!encUrl) continue; // Les épisodes RSS doivent avoir un fichier média
 
-      const itemTitle = this.cleanText(item.title || "Épisode sans titre");
+      const itemTitle = this.cleanText(item.title || "Épisode sans titre", true);
       const guid = item.guid?.["#text"] || (typeof item.guid === "string" ? item.guid : encUrl);
       const desc = this.cleanText(item.description || item["itunes:summary"] || "");
 
@@ -220,19 +221,13 @@ export class RssParserService {
     };
   }
 
-  private static cleanText(text: any): string {
+  private static cleanText(text: any, isTitle = false): string {
     if (!text || typeof text !== "string") return "";
-    return text
+    const stripped = text
       .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/gi, "$1")
-      .replace(/<[^>]+>/g, "")
-      .replace(/&amp;/g, "&")
-      .replace(/&lt;/g, "<")
-      .replace(/&gt;/g, ">")
-      .replace(/&quot;/g, '"')
-      .replace(/&#39;/g, "'")
-      .replace(/&apos;/g, "'")
-      .replace(/\s+/g, " ")
-      .trim();
+      .replace(/<[^>]+>/g, "");
+    const decoded = isTitle ? cleanDisplayTitle(stripped) : decodeHtmlEntities(stripped);
+    return decoded.replace(/\s+/g, " ").trim();
   }
 
   private static parseDuration(raw: string): number {

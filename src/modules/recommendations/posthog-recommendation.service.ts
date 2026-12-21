@@ -1,6 +1,7 @@
 import { Prisma } from "@prisma/client";
 import { prisma } from "../../config/prisma.js";
 import { PosthogAnalyticsService } from "../../services/posthog-analytics.service.js";
+import { cleanDisplayTitle, decodeHtmlEntities, sanitizeEpisodeOutput, sanitizePodcastOutput } from "../../utils/text.js";
 
 // Explicit card projection: never return storage keys, internal notes or premium media URLs.
 const cardSelect = {
@@ -303,19 +304,19 @@ const topPositiveKeys = (map: Map<string, number>, max: number) =>
 
 const toCard = (candidate: CandidateCard): RecommendationCard => {
   const podcast = candidate.podcast
-    ? {
+    ? sanitizePodcastOutput({
         id: candidate.podcast.id,
         name: candidate.podcast.name,
         slug: candidate.podcast.slug,
         cover: candidate.podcast.cover,
         isPremium: candidate.podcast.isPremium,
-      }
+      })
     : candidate.podcast;
   return {
     id: candidate.id,
-    title: candidate.title,
+    title: cleanDisplayTitle(candidate.title),
     slug: candidate.slug,
-    summary: candidate.summary,
+    summary: typeof candidate.summary === "string" ? decodeHtmlEntities(candidate.summary) : candidate.summary,
     cover: candidate.cover,
     durationSeconds: candidate.durationSeconds,
     publishedAt: candidate.publishedAt,
@@ -327,7 +328,12 @@ const toCard = (candidate: CandidateCard): RecommendationCard => {
   };
 };
 
-const diversifyCandidates = (candidates: CandidateCard[], limit: number, maxPerPodcast = 2): RecommendationCard[] => {
+const diversifyCandidates = (
+  candidates: CandidateCard[],
+  limit: number,
+  maxPerPodcast = 2,
+  strictCap = false,
+): RecommendationCard[] => {
   const items: RecommendationCard[] = [];
   const seen = new Set<string>();
   const perPodcast = new Map<string, number>();
@@ -341,18 +347,38 @@ const diversifyCandidates = (candidates: CandidateCard[], limit: number, maxPerP
       perPodcast.set(candidate.podcastId, count + 1);
       items.push(toCard(candidate));
       if (items.length >= limit) break;
-    } else {
+    } else if (!strictCap) {
       overflow.push(candidate);
     }
   }
-  for (const candidate of overflow) {
-    if (items.length >= limit) break;
-    if (!seen.has(candidate.id)) {
-      seen.add(candidate.id);
-      items.push(toCard(candidate));
+  if (!strictCap) {
+    for (const candidate of overflow) {
+      if (items.length >= limit) break;
+      if (!seen.has(candidate.id)) {
+        seen.add(candidate.id);
+        items.push(toCard(candidate));
+      }
     }
   }
   return items;
+};
+
+const getEffectiveLanguage = (candidate: {
+  languageCode?: string | null;
+  podcast?: { primaryLanguageCode?: string | null } | null;
+}): string | null => {
+  const code = candidate.languageCode || candidate.podcast?.primaryLanguageCode;
+  return typeof code === "string" && code.trim() ? code.trim().toLowerCase() : null;
+};
+
+const isLanguageCompatible = (
+  seedLanguageCode: string | null | undefined,
+  candidate: { languageCode?: string | null; podcast?: { primaryLanguageCode?: string | null } | null },
+): boolean => {
+  if (!seedLanguageCode || !seedLanguageCode.trim()) return true;
+  const candLang = getEffectiveLanguage(candidate);
+  if (!candLang) return false;
+  return candLang === seedLanguageCode.trim().toLowerCase();
 };
 
 const createEmptySignals = (): UserSignals => ({
@@ -411,38 +437,57 @@ export class PosthogRecommendationService {
     };
   }
 
-  static async trending(limit = 12, exclusions: Prisma.EpisodeWhereInput = {}) {
+  static async trending(limit = 12, exclusions: Prisma.EpisodeWhereInput = {}, now: Date = new Date()) {
     const trends = await PosthogAnalyticsService.trending();
     const items: RecommendationCard[] = [];
     const seen = new Set<string>();
+    const seenPodcasts = new Set<string>();
+
+    const recent60Ms = now.getTime() - 60 * 86_400_000;
+    const recent180Ms = now.getTime() - 180 * 86_400_000;
+    const isWithin = (card: RecommendationCard, cutoffMs: number) =>
+      card.publishedAt ? new Date(card.publishedAt).getTime() >= cutoffMs : false;
+
     const add = (cards: RecommendationCard[]) => {
-      for (const card of cards) {
-        if (!seen.has(card.id) && items.length < limit) {
-          seen.add(card.id);
-          items.push(card);
-        }
+      for (const rawCard of cards) {
+        if (items.length >= limit) break;
+        if (seen.has(rawCard.id)) continue;
+        if (rawCard.podcastId && seenPodcasts.has(rawCard.podcastId)) continue;
+        seen.add(rawCard.id);
+        if (rawCard.podcastId) seenPodcasts.add(rawCard.podcastId);
+        items.push(sanitizeEpisodeOutput(rawCard));
       }
     };
+
+    const deferredPosthog180: RecommendationCard[] = [];
+    const deferredPosthogOld: RecommendationCard[] = [];
     if (limit > 0 && trends.episodes.length) {
       const cards = await prisma.episode.findMany({
         where: this.visible({ AND: [exclusions, { id: { in: trends.episodes.map(row => row.episodeId) } }] }),
         select: cardSelect,
       });
       const byId = new Map(cards.map(card => [card.id, card]));
-      add(trends.episodes.flatMap(row => (byId.has(row.episodeId) ? [byId.get(row.episodeId)!] : [])));
+      const ordered = trends.episodes.flatMap(row => (byId.has(row.episodeId) ? [byId.get(row.episodeId)!] : []));
+      add(ordered.filter(c => isWithin(c, recent60Ms)));
+      deferredPosthog180.push(...ordered.filter(c => !isWithin(c, recent60Ms) && isWithin(c, recent180Ms)));
+      deferredPosthogOld.push(...ordered.filter(c => !isWithin(c, recent180Ms)));
     }
     const posthogCount = items.length;
+
+    const deferredStats180: RecommendationCard[] = [];
+    const deferredStatsOld: RecommendationCard[] = [];
     if (items.length < limit) {
+      const statsPoolTake = Math.min(100, Math.max(limit * 4, 32));
       const popular = await prisma.episodeDailyStats.groupBy({
         by: ["episodeId"],
         where: {
-          date: { gte: new Date(Date.now() - 7 * 86_400_000) },
+          date: { gte: new Date(now.getTime() - 7 * 86_400_000) },
           plays: { gt: 0 },
           episode: this.visible({ AND: [exclusions, { id: { notIn: [...seen] } }] }),
         },
         _sum: { plays: true },
         orderBy: [{ _sum: { plays: "desc" } }, { episodeId: "asc" }],
-        take: limit - items.length,
+        take: statsPoolTake,
       });
       if (popular.length) {
         const cards = await prisma.episode.findMany({
@@ -450,19 +495,74 @@ export class PosthogRecommendationService {
           select: cardSelect,
         });
         const byId = new Map(cards.map(card => [card.id, card]));
-        add(popular.flatMap(row => (byId.has(row.episodeId) ? [byId.get(row.episodeId)!] : [])));
+        const ordered = popular.flatMap(row => (byId.has(row.episodeId) ? [byId.get(row.episodeId)!] : []));
+        add(ordered.filter(c => isWithin(c, recent60Ms)));
+        deferredStats180.push(...ordered.filter(c => !isWithin(c, recent60Ms) && isWithin(c, recent180Ms)));
+        deferredStatsOld.push(...ordered.filter(c => !isWithin(c, recent180Ms)));
       }
     }
+
+    // Repli progressif : épisodes récents (60j), puis 180j, puis catalogue complet (toujours 1 épisode max / émission)
     if (items.length < limit) {
-      add(
-        await prisma.episode.findMany({
-          where: this.visible({ AND: [exclusions, { id: { notIn: [...seen] } }] }),
-          select: cardSelect,
-          orderBy: [{ publishedAt: { sort: "desc", nulls: "last" } }, { id: "asc" }],
-          take: limit - items.length,
+      const recentFallback = await prisma.episode.findMany({
+        where: this.visible({
+          AND: [
+            exclusions,
+            { id: { notIn: [...seen] } },
+            ...(seenPodcasts.size ? [{ podcastId: { notIn: [...seenPodcasts] } }] : []),
+            { publishedAt: { gte: new Date(recent60Ms) } },
+          ],
         }),
-      );
+        select: cardSelect,
+        orderBy: [{ publishedAt: { sort: "desc", nulls: "last" } }, { id: "asc" }],
+        take: Math.min(80, Math.max((limit - items.length) * 4, 24)),
+      });
+      add(recentFallback);
     }
+
+    if (items.length < limit) {
+      add(deferredPosthog180);
+      add(deferredStats180);
+    }
+
+    if (items.length < limit) {
+      const mediumFallback = await prisma.episode.findMany({
+        where: this.visible({
+          AND: [
+            exclusions,
+            { id: { notIn: [...seen] } },
+            ...(seenPodcasts.size ? [{ podcastId: { notIn: [...seenPodcasts] } }] : []),
+            { publishedAt: { gte: new Date(recent180Ms) } },
+          ],
+        }),
+        select: cardSelect,
+        orderBy: [{ publishedAt: { sort: "desc", nulls: "last" } }, { id: "asc" }],
+        take: Math.min(80, Math.max((limit - items.length) * 4, 24)),
+      });
+      add(mediumFallback);
+    }
+
+    if (items.length < limit) {
+      add(deferredPosthogOld);
+      add(deferredStatsOld);
+    }
+
+    if (items.length < limit) {
+      const anyFallback = await prisma.episode.findMany({
+        where: this.visible({
+          AND: [
+            exclusions,
+            { id: { notIn: [...seen] } },
+            ...(seenPodcasts.size ? [{ podcastId: { notIn: [...seenPodcasts] } }] : []),
+          ],
+        }),
+        select: cardSelect,
+        orderBy: [{ publishedAt: { sort: "desc", nulls: "last" } }, { id: "asc" }],
+        take: Math.min(80, Math.max((limit - items.length) * 4, 24)),
+      });
+      add(anyFallback);
+    }
+
     return {
       configured: trends.configured,
       source: posthogCount === 0 ? "database" : posthogCount === items.length ? "posthog" : "mixed",
@@ -1234,32 +1334,45 @@ export class PosthogRecommendationService {
       ? coListenCandidates[Math.floor(rng() * coListenCandidates.length)]
       : null;
 
-    // 1. "Parce que tu as écouté [Émission]"
+    // 1. "Parce que tu as écouté [Émission]" — cohérence stricte thème/catégorie ET langue
     if (becauseAnchor) {
       const seedTopicIds = becauseAnchor.topics.map(t => t.topicId);
       const seedCategoryIds = becauseAnchor.categories.map(c => c.categoryId);
-      const similarityClauses: Prisma.EpisodeWhereInput[] = [];
+      const themeClauses: Prisma.EpisodeWhereInput[] = [];
 
       if (seedTopicIds.length) {
-        similarityClauses.push({ topics: { some: { topicId: { in: seedTopicIds } } } });
-        similarityClauses.push({ podcast: { topics: { some: { topicId: { in: seedTopicIds } } } } });
+        themeClauses.push({ topics: { some: { topicId: { in: seedTopicIds } } } });
+        themeClauses.push({ podcast: { topics: { some: { topicId: { in: seedTopicIds } } } } });
       }
       if (seedCategoryIds.length) {
-        similarityClauses.push({ podcast: { categories: { some: { categoryId: { in: seedCategoryIds } } } } });
-      }
-      if (becauseAnchor.primaryLanguageCode) {
-        similarityClauses.push({
-          OR: [
-            { languageCode: becauseAnchor.primaryLanguageCode },
-            { podcast: { primaryLanguageCode: becauseAnchor.primaryLanguageCode } },
-          ],
-        });
+        themeClauses.push({ podcast: { categories: { some: { categoryId: { in: seedCategoryIds } } } } });
       }
 
-      if (similarityClauses.length > 0) {
+      if (themeClauses.length > 0) {
+        const languageFilter: Prisma.EpisodeWhereInput[] = becauseAnchor.primaryLanguageCode
+          ? [
+              {
+                OR: [
+                  { languageCode: becauseAnchor.primaryLanguageCode },
+                  {
+                    AND: [
+                      { languageCode: null },
+                      { podcast: { primaryLanguageCode: becauseAnchor.primaryLanguageCode } },
+                    ],
+                  },
+                ],
+              },
+            ]
+          : [];
+
         const similarCandidates = await prisma.episode.findMany({
           where: this.visible({
-            AND: [exclusions, { podcastId: { not: becauseAnchor.id } }, { OR: similarityClauses }],
+            AND: [
+              exclusions,
+              { podcastId: { not: becauseAnchor.id } },
+              { OR: themeClauses },
+              ...languageFilter,
+            ],
           }),
           select: candidateSelect,
           orderBy: [{ publishedAt: { sort: "desc", nulls: "last" } }, { id: "asc" }],
@@ -1270,6 +1383,16 @@ export class PosthogRecommendationService {
         const seedCatSet = new Set(seedCategoryIds);
 
         const rankedSimilar = similarCandidates
+          .filter(candidate => {
+            if (!isLanguageCompatible(becauseAnchor.primaryLanguageCode, candidate)) return false;
+            const epTopicIds = new Set([
+              ...(candidate.topics ?? []).map(t => t.topic.id),
+              ...(candidate.podcast?.topics ?? []).map(t => t.topic.id),
+            ]);
+            const hasTopicMatch = [...epTopicIds].some(tid => seedTopicSet.has(tid));
+            const hasCatMatch = (candidate.podcast?.categories ?? []).some(c => seedCatSet.has(c.categoryId));
+            return hasTopicMatch || hasCatMatch;
+          })
           .map(candidate => {
             let score = 0;
             const epTopicIds = new Set([
@@ -1282,8 +1405,7 @@ export class PosthogRecommendationService {
             for (const c of candidate.podcast?.categories ?? []) {
               if (seedCatSet.has(c.categoryId)) score += 2.5;
             }
-            const lang = candidate.languageCode || candidate.podcast?.primaryLanguageCode;
-            if (becauseAnchor.primaryLanguageCode && lang === becauseAnchor.primaryLanguageCode) {
+            if (isLanguageCompatible(becauseAnchor.primaryLanguageCode, candidate)) {
               score += 2.0;
             }
             score += 2.0 * recencyDecay(candidate.publishedAt, 30, now.getTime());
@@ -1292,16 +1414,17 @@ export class PosthogRecommendationService {
           .sort((a, b) => b.score - a.score || a.candidate.id.localeCompare(b.candidate.id));
 
         const variedSimilar = applyControlledTopShuffle(rankedSimilar, rng, { topK: 20, maxJitter: 3.5 });
-        const items = diversifyCandidates(variedSimilar.map(r => r.candidate), limit, 2);
+        const items = diversifyCandidates(variedSimilar.map(r => r.candidate), limit, 1, true);
         if (items.length > 0) {
+          const cleanSeedName = cleanDisplayTitle(becauseAnchor.name);
           shelves.push({
             id: `because-you-listened-${becauseAnchor.id}`,
             type: "BECAUSE_YOU_LISTENED",
-            title: `Parce que tu as écouté ${becauseAnchor.name}`,
+            title: `Parce que tu as écouté ${cleanSeedName}`,
             subtitle: "Émissions et épisodes proches par thème et langue",
             seedPodcast: {
               id: becauseAnchor.id,
-              name: becauseAnchor.name,
+              name: cleanSeedName,
               slug: becauseAnchor.slug,
               cover: becauseAnchor.cover,
             },
@@ -1311,7 +1434,7 @@ export class PosthogRecommendationService {
       }
     }
 
-    // 2. "Les auditeurs de [Émission] écoutent aussi" (co-écoute SQL simple)
+    // 2. "Les auditeurs de [Émission] écoutent aussi" (co-écoute SQL avec cohérence langue + thème/communauté)
     if (coListenAnchor) {
       const coRows = await Promise.resolve()
         .then(async () => {
@@ -1352,6 +1475,7 @@ export class PosthogRecommendationService {
 
       if (coRows.length > 0) {
         const coRank = new Map(coRows.map((row, idx) => [row.podcastId, coRows.length - idx]));
+        const coCountMap = new Map(coRows.map(row => [row.podcastId, row.coListeners]));
         const coPodcastIds = coRows.map(r => r.podcastId);
         const coEpisodes = await prisma.episode.findMany({
           where: this.visible({ AND: [exclusions, { podcastId: { in: coPodcastIds } }] }),
@@ -1360,24 +1484,59 @@ export class PosthogRecommendationService {
           take: Math.min(48, limit * 4),
         });
 
-        const rankedCo = coEpisodes
-          .map(candidate => ({
-            candidate,
-            score: (coRank.get(candidate.podcastId) ?? 0) + recencyDecay(candidate.publishedAt, 30, now.getTime()),
-          }))
+        const anchorTopicSet = new Set(coListenAnchor.topics.map(t => t.topicId));
+        const anchorCatSet = new Set(coListenAnchor.categories.map(c => c.categoryId));
+        const anchorHasTaxonomy = anchorTopicSet.size > 0 || anchorCatSet.size > 0;
+
+        const coherentCoEpisodes = coEpisodes.filter(candidate => {
+          // Toujours exiger la compatibilité de langue quand connue
+          if (!isLanguageCompatible(coListenAnchor.primaryLanguageCode, candidate)) return false;
+
+          const coListeners = coCountMap.get(candidate.podcastId) ?? 0;
+          const candTopicIds = new Set([
+            ...(candidate.topics ?? []).map(t => t.topic.id),
+            ...(candidate.podcast?.topics ?? []).map(t => t.topic.id),
+          ]);
+          const hasTopicMatch = [...candTopicIds].some(tid => anchorTopicSet.has(tid));
+          const hasCatMatch = (candidate.podcast?.categories ?? []).some(c => anchorCatSet.has(c.categoryId));
+
+          if (anchorHasTaxonomy) {
+            return hasTopicMatch || hasCatMatch || coListeners >= 5;
+          }
+          return coListeners >= 2;
+        });
+
+        const rankedCo = coherentCoEpisodes
+          .map(candidate => {
+            const candTopicIds = new Set([
+              ...(candidate.topics ?? []).map(t => t.topic.id),
+              ...(candidate.podcast?.topics ?? []).map(t => t.topic.id),
+            ]);
+            const topicBoost = [...candTopicIds].some(tid => anchorTopicSet.has(tid)) ? 3.0 : 0;
+            const catBoost = (candidate.podcast?.categories ?? []).some(c => anchorCatSet.has(c.categoryId)) ? 2.0 : 0;
+            return {
+              candidate,
+              score:
+                (coRank.get(candidate.podcastId) ?? 0) +
+                topicBoost +
+                catBoost +
+                recencyDecay(candidate.publishedAt, 30, now.getTime()),
+            };
+          })
           .sort((a, b) => b.score - a.score || a.candidate.id.localeCompare(b.candidate.id));
 
         const variedCo = applyControlledTopShuffle(rankedCo, rng, { topK: 20, maxJitter: 2.5 });
-        const coItems = diversifyCandidates(variedCo.map(r => r.candidate), limit, 2);
+        const coItems = diversifyCandidates(variedCo.map(r => r.candidate), limit, 1, true);
         if (coItems.length > 0) {
+          const cleanSeedName = cleanDisplayTitle(coListenAnchor.name);
           shelves.push({
             id: `listeners-also-listen-${coListenAnchor.id}`,
             type: "LISTENERS_ALSO_LISTEN",
-            title: `Les auditeurs de ${coListenAnchor.name} écoutent aussi`,
+            title: `Les auditeurs de ${cleanSeedName} écoutent aussi`,
             subtitle: "Plébiscité par la même communauté d'auditeurs",
             seedPodcast: {
               id: coListenAnchor.id,
-              name: coListenAnchor.name,
+              name: cleanSeedName,
               slug: coListenAnchor.slug,
               cover: coListenAnchor.cover,
             },

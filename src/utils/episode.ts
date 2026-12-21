@@ -1,3 +1,5 @@
+import { sanitizeEpisodeOutput } from "./text.js";
+
 export function formatEpisodeWithMediaFlags(episode: any) {
   if (!episode) return episode;
 
@@ -62,7 +64,7 @@ export function formatEpisodeWithMediaFlags(episode: any) {
     dominantCover = episode.cover || episode.podcast?.cover || null;
   }
 
-  return {
+  return sanitizeEpisodeOutput({
     ...episode,
     cover: dominantCover,
     effectiveCover: dominantCover,
@@ -74,7 +76,7 @@ export function formatEpisodeWithMediaFlags(episode: any) {
     defaultMode,
     primaryAudioSource,
     primaryVideoSource,
-  };
+  });
 }
 
 export function redactPremiumEpisodeMedia(episode: any, hasAccess: boolean) {

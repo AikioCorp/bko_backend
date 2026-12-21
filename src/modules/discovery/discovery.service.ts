@@ -1,6 +1,7 @@
 import { prisma } from "../../config/prisma.js";
 import { formatEpisodeWithMediaFlags } from "../../utils/episode.js";
 import { formatEpisodeLanguages, formatPodcastLanguages } from "../../utils/language.js";
+import { cleanDisplayTitle, sanitizeSectionOutput } from "../../utils/text.js";
 
 export class DiscoveryService {
   static async getCategoryShelves(countryId = "all") {
@@ -17,7 +18,7 @@ export class DiscoveryService {
         }}}
       }
     });
-    return categories.map(category => ({id:category.id,slug:category.slug,name:category.name,count:category._count.podcasts,podcasts:category.podcasts.map(item=>formatPodcastLanguages(item.podcast))}));
+    return categories.map(category => ({id:category.id,slug:category.slug,name:cleanDisplayTitle(category.name),count:category._count.podcasts,podcasts:category.podcasts.map(item=>formatPodcastLanguages(item.podcast))}));
   }
 
   static async getExploreData() {
@@ -173,24 +174,26 @@ export class DiscoveryService {
       },
     });
 
-    // Masquer automatiquement les sections vides et formater les Ǹpisodes
+    // Masquer automatiquement les sections vides et formater les épisodes
     const activeSections = sections
       .filter((s) => s.items && s.items.length > 0)
-      .map((s) => ({
-        ...s,
-        items: s.items
-          .map((item) => ({
-            ...item,
-            podcast: item.podcast ? formatPodcastLanguages(item.podcast) : null,
-            episode: item.episode ? formatEpisodeLanguages(formatEpisodeWithMediaFlags(item.episode)) : null,
-          }))
-          // Un ǸlǸment Ǹditorial dont le podcast/Ǹpisode n'est plus publiǸ disparaǩt de l'accueil.
-          .filter((item) => {
-            if (item.podcast && item.podcast.status !== "PUBLISHED") return false;
-            if (item.episode && (item.episode.status !== "PUBLISHED" || item.episode.podcast.status !== "PUBLISHED")) return false;
-            return !!(item.podcast || item.episode || item.person || item.collection || item.topic);
-          }),
-      }))
+      .map((s) =>
+        sanitizeSectionOutput({
+          ...s,
+          items: s.items
+            .map((item) => ({
+              ...item,
+              podcast: item.podcast ? formatPodcastLanguages(item.podcast) : null,
+              episode: item.episode ? formatEpisodeLanguages(formatEpisodeWithMediaFlags(item.episode)) : null,
+            }))
+            // Un élément éditorial dont le podcast/épisode n'est plus publié disparaît de l'accueil.
+            .filter((item) => {
+              if (item.podcast && item.podcast.status !== "PUBLISHED") return false;
+              if (item.episode && (item.episode.status !== "PUBLISHED" || item.episode.podcast.status !== "PUBLISHED")) return false;
+              return !!(item.podcast || item.episode || item.person || item.collection || item.topic);
+            }),
+        })
+      )
       .filter((s) => s.items.length > 0);
 
     return activeSections;

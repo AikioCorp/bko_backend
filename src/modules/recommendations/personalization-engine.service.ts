@@ -13,6 +13,13 @@ import { HybridRankingStrategy } from "./ranking.service.js";
 import { DiversificationService } from "./diversification.service.js";
 import { DiscoveryService } from "../discovery/discovery.service.js";
 import { HeroService } from "../discovery/hero.service.js";
+import {
+  cleanDisplayTitle,
+  sanitizeEpisodeOutput,
+  sanitizeHeroSlideOutput,
+  sanitizePodcastOutput,
+  sanitizeSectionOutput,
+} from "../../utils/text.js";
 
 interface CacheEntry {
   data: RecommendationBatchResponse;
@@ -279,7 +286,7 @@ export class PersonalizationEngineService {
       });
     }
 
-    // B. Du nouveau dans vos émissions (abonnements de l'utilisateur connecté)
+      // B. Du nouveau dans vos émissions (abonnements de l'utilisateur connecté)
     if (newFromFollowsItems.length > 0) {
       sections.push({
         id: "section_new_from_follows",
@@ -301,14 +308,14 @@ export class PersonalizationEngineService {
           id: `item_follow_${ep.id}`,
           targetType: "EPISODE",
           position: idx,
-          reason: `Nouvel épisode de ${ep.podcast?.name}`,
+          reason: `Nouvel épisode de ${cleanDisplayTitle(ep.podcast?.name || "")}`,
           attribution: {
             batchId,
             engineVersion: this.ENGINE_VERSION,
             variant,
             sectionSlug: "new-from-follows",
           },
-          episode: ep,
+          episode: sanitizeEpisodeOutput(ep),
         })),
       });
     }
@@ -433,10 +440,26 @@ export class PersonalizationEngineService {
       (sectionTitles[section.slug] && Object.prototype.hasOwnProperty.call(sectionAliases, section.id)) ||
       (section.slug.startsWith("lang-") && section.slug !== "lang-selection")
     );
+    const podcastRowSlugs = new Set([
+      "new-podcasts",
+      "voices-discover",
+      "active-podcasts",
+      "popular-now",
+      "discover-podcasts",
+    ]);
     for (let index = 0; index < automatic.length; index += 4) {
       await Promise.all(automatic.slice(index, index + 4).map(async section => {
+        const isDeepPool =
+          podcastRowSlugs.has(section.slug) ||
+          section.slug === "lang-selection" ||
+          section.slug.startsWith("lang-");
         const details = await this.getSectionDetails(section.slug, {
-          userId, anonymousId, countryId, category, batchId, limit: Math.max(8, section.items.length),
+          userId,
+          anonymousId,
+          countryId,
+          category,
+          batchId,
+          limit: isDeepPool ? 24 : Math.max(12, section.items.length),
         });
         if (!details) throw new Error(`SECTION_SELECTION_MISSING:${section.slug}`);
         section.title = details.section.title;
@@ -446,6 +469,10 @@ export class PersonalizationEngineService {
         section.discoveryContext = details.section.discoveryContext;
       }));
     }
+
+    // Déduplication inter-étagères (PODCAST_ROW) et variété par émission (EPISODE_ROW / langues)
+    this.deduplicateAndDiversifyHomeSections(sections, trending);
+
     for (let index = sections.length - 1; index >= 0; index--) {
       if (!sections[index].items.length) sections.splice(index, 1);
     }
@@ -564,7 +591,18 @@ export class PersonalizationEngineService {
       }
     }
 
-    const heroEpisode = heroSlides[0]?.episode || diversifiedEpisodes[0] || null;
+    const cleanSections = sections.map((sec) => sanitizeSectionOutput(sec));
+    const cleanHeroSlides = heroSlides.map((slide) => sanitizeHeroSlideOutput(slide));
+    const cleanTrending = trending.map((pod) => sanitizePodcastOutput(pod));
+    const cleanLatestEpisodes = diversifiedEpisodes.slice(0, 24).map((ep) => sanitizeEpisodeOutput(ep));
+    const cleanFeed = {
+      ...feed,
+      items: feed.items.map((item) => ({
+        ...item,
+        episode: item.episode ? sanitizeEpisodeOutput(item.episode) : item.episode,
+      })),
+    };
+    const heroEpisode = cleanHeroSlides[0]?.episode || cleanLatestEpisodes[0] || null;
 
     // 7. Enregistrement asynchrone du lot (Batch) pour suivi et attribution sans bloquer
     void this.persistBatchRecord(batchId, userId, anonymousId, variant);
@@ -574,13 +612,13 @@ export class PersonalizationEngineService {
       engineVersion: this.ENGINE_VERSION,
       variant,
       personalizationActive: isPersonalized,
-      sections,
-      heroSlides,
+      sections: cleanSections,
+      heroSlides: cleanHeroSlides,
       heroEpisode,
-      trending,
-      latestEpisodes: diversifiedEpisodes.slice(0, 24),
+      trending: cleanTrending,
+      latestEpisodes: cleanLatestEpisodes,
       categoryShelves: [], // Allégé : Les catégories en bas sont supprimées pour des performances ultra-rapides
-      feed,
+      feed: cleanFeed,
     };
 
     // Mise en cache
@@ -636,7 +674,7 @@ export class PersonalizationEngineService {
           variant,
           sectionSlug: "infinite-feed",
         },
-        episode: ep,
+        episode: sanitizeEpisodeOutput(ep),
       })),
       nextCursor: feedResult.nextCursor,
       hasMore: feedResult.hasMore,
@@ -762,11 +800,11 @@ export class PersonalizationEngineService {
         position: offset + idx,
         reason: "En cours",
         attribution: { batchId, engineVersion: this.ENGINE_VERSION, variant, sectionSlug: "continue-listening" },
-        episode: {
+        episode: sanitizeEpisodeOutput({
           ...h.episode,
           positionSeconds: h.positionSeconds,
           completed: h.completed,
-        },
+        }),
       }));
 
       return {
@@ -844,9 +882,9 @@ export class PersonalizationEngineService {
         id: `item_follow_${ep.id}`,
         targetType: "EPISODE",
         position: offset + idx,
-        reason: `Nouvel épisode de ${ep.podcast?.name}`,
+        reason: `Nouvel épisode de ${cleanDisplayTitle(ep.podcast?.name || "")}`,
         attribution: { batchId, engineVersion: this.ENGINE_VERSION, variant, sectionSlug: "new-from-follows" },
-        episode: ep,
+        episode: sanitizeEpisodeOutput(ep),
       }));
 
       return {
@@ -913,11 +951,15 @@ export class PersonalizationEngineService {
         target = rule.target;
         if (target === "PODCAST") {
           const where = rule.where as import("@prisma/client").Prisma.PodcastWhereInput;
+          const podcastOrderBy =
+            slug === "popular-now"
+              ? [{ followers: { _count: "desc" as const } }, { id: "asc" as const }]
+              : slug === "voices-discover"
+                ? [{ followers: { _count: "asc" as const } }, { createdAt: "desc" as const }, { id: "asc" as const }]
+                : [{ createdAt: "desc" as const }, { id: "asc" as const }];
           [total, entities] = await Promise.all([
             prisma.podcast.count({ where }),
-            prisma.podcast.findMany({ where, orderBy: slug === "popular-now"
-              ? [{ followers: { _count: "desc" } }, { id: "asc" }]
-              : [{ createdAt: "desc" }, { id: "asc" }], skip: offset, take: limit, include: podcastInclude }),
+            prisma.podcast.findMany({ where, orderBy: podcastOrderBy, skip: offset, take: limit, include: podcastInclude }),
           ]);
         } else {
           const where = rule.where as import("@prisma/client").Prisma.EpisodeWhereInput;
@@ -927,6 +969,17 @@ export class PersonalizationEngineService {
             const validIds = (rule.ids || []).filter(id => byId.has(id));
             total = validIds.length;
             entities = validIds.slice(offset, offset + limit).map(id => byId.get(id));
+          } else if (slug === "lang-selection" || slug.startsWith("lang-")) {
+            const poolLimit = Math.min(200, Math.max((offset + limit) * 4, 80));
+            const rawEpisodes = await prisma.episode.findMany({
+              where,
+              orderBy: [{ publishedAt: "desc" }, { id: "asc" }],
+              take: poolLimit,
+              include: episodeInclude,
+            });
+            const capped = this.capEpisodesPerPodcastRoundRobin(rawEpisodes, 2);
+            total = capped.length;
+            entities = capped.slice(offset, offset + limit);
           } else {
             [total, entities] = await Promise.all([
               prisma.episode.count({ where }),
@@ -936,8 +989,8 @@ export class PersonalizationEngineService {
           }
         }
       }
-      const title = slug === "for-you" && !personalized ? "Découvertes du moment" : definition[0];
-      const subtitle = slug === "for-you" && !personalized ? "Sélection de découverte ; personnalisez vos goûts pour l’affiner" : definition[1];
+      const title = cleanDisplayTitle(slug === "for-you" && !personalized ? "Découvertes du moment" : definition[0]);
+      const subtitle = cleanDisplayTitle(slug === "for-you" && !personalized ? "Sélection de découverte ; personnalisez vos goûts pour l’affiner" : definition[1]);
       return {
         section: { id: Object.keys(sectionAliases).find(id => sectionAliases[id] === slug) || slug,
           slug, title, subtitle, type: target === "PODCAST" ? "PODCAST_ROW" : "EPISODE_ROW", sourceMode: "AUTOMATIC",
@@ -947,7 +1000,9 @@ export class PersonalizationEngineService {
         items: entities.map((entity, index) => ({ id: `item_${slug}_${entity.id}`, targetType: target,
           position: offset + index, reason: title,
           attribution: { batchId, engineVersion: this.ENGINE_VERSION, variant, sectionSlug: slug },
-          ...(target === "PODCAST" ? { podcast: entity } : { episode: entity }) })),
+          ...(target === "PODCAST"
+            ? { podcast: sanitizePodcastOutput(entity) }
+            : { episode: sanitizeEpisodeOutput(entity) }) })),
         pagination: { offset, limit, total, hasMore: offset + entities.length < total },
       };
     }
@@ -992,22 +1047,22 @@ export class PersonalizationEngineService {
         position: offset + idx,
         reason: "Sélection éditoriale",
         attribution: { batchId, engineVersion: this.ENGINE_VERSION, variant, sectionSlug: editorialSec.slug },
-        episode: item.episode || undefined,
-        podcast: item.podcast || undefined,
+        episode: item.episode ? sanitizeEpisodeOutput(item.episode) : undefined,
+        podcast: item.podcast ? sanitizePodcastOutput(item.podcast) : undefined,
       }));
 
       return {
         section: {
           id: editorialSec.id,
           slug: editorialSec.slug,
-          title: editorialSec.title,
-          subtitle: editorialSec.subtitle,
+          title: cleanDisplayTitle(editorialSec.title),
+          subtitle: editorialSec.subtitle ? cleanDisplayTitle(editorialSec.subtitle) : editorialSec.subtitle,
           type: editorialSec.type,
           sourceMode: editorialSec.sourceMode,
           discoveryContext: {
             targetUrl: `/explore?view=${editorialSec.type === "PODCAST_ROW" ? "podcasts" : "episodes"}`,
             view: editorialSec.type === "PODCAST_ROW" ? "podcasts" : "episodes",
-            label: editorialSec.title,
+            label: cleanDisplayTitle(editorialSec.title),
           },
         },
         items,
@@ -1055,8 +1110,8 @@ export class PersonalizationEngineService {
         position: offset + idx,
         reason: "Collection éditoriale",
         attribution: { batchId, engineVersion: this.ENGINE_VERSION, variant, sectionSlug: collection.slug },
-        episode: item.episode || undefined,
-        podcast: item.podcast || undefined,
+        episode: item.episode ? sanitizeEpisodeOutput(item.episode) : undefined,
+        podcast: item.podcast ? sanitizePodcastOutput(item.podcast) : undefined,
       }));
 
       const hasPodcasts = validItems.some((i) => !!i.podcast);
@@ -1067,14 +1122,14 @@ export class PersonalizationEngineService {
         section: {
           id: collection.id,
           slug: collection.slug,
-          title: collection.title,
-          subtitle: collection.description,
+          title: cleanDisplayTitle(collection.title),
+          subtitle: collection.description ? cleanDisplayTitle(collection.description) : collection.description,
           type: inferredType,
           sourceMode: "MANUAL",
           discoveryContext: {
             targetUrl: `/discovery/sections/${collection.slug || collection.id}`,
             view: inferredType === "PODCAST_ROW" ? "podcasts" : "episodes",
-            label: collection.title,
+            label: cleanDisplayTitle(collection.title),
           },
         },
         items,
@@ -1088,6 +1143,152 @@ export class PersonalizationEngineService {
     }
 
     return null;
+  }
+
+  /**
+   * Plafonne une liste d'épisodes à `maxPerPodcast` par émission en privilégiant
+   * d'abord 1 épisode par émission (round-robin) pour maximiser la variété.
+   */
+  static capEpisodesPerPodcastRoundRobin<T extends { id?: string; podcastId?: string; podcast?: { id?: string } }>(
+    episodes: T[],
+    maxPerPodcast = 2,
+    limit?: number
+  ): T[] {
+    if (!episodes.length || maxPerPodcast <= 0) return [];
+    const seenIds = new Set<string>();
+    const byPodcast = new Map<string, T[]>();
+    const podcastOrder: string[] = [];
+
+    for (const ep of episodes) {
+      if (ep.id && seenIds.has(ep.id)) continue;
+      if (ep.id) seenIds.add(ep.id);
+      const pid = ep.podcastId || ep.podcast?.id || ep.id || "__unknown__";
+      if (!byPodcast.has(pid)) {
+        byPodcast.set(pid, []);
+        podcastOrder.push(pid);
+      }
+      const bucket = byPodcast.get(pid)!;
+      if (bucket.length < maxPerPodcast) {
+        bucket.push(ep);
+      }
+    }
+
+    const result: T[] = [];
+    for (let round = 0; round < maxPerPodcast; round++) {
+      for (const pid of podcastOrder) {
+        const bucket = byPodcast.get(pid)!;
+        if (round < bucket.length) {
+          result.push(bucket[round]);
+          if (limit && result.length >= limit) return result;
+        }
+      }
+    }
+    return result;
+  }
+
+  /**
+   * Déduplique les étagères d'accueil entre elles et garantit la variété par émission :
+   * - Étagères PODCAST_ROW : aucun doublon d'émission entre étagères consécutives
+   *   (ex: "Nouvelles émissions" vs "Des voix à découvrir"), et exclusion des Top Émissions
+   *   pour "Des voix à découvrir" / "Émissions à découvrir" dès que le catalogue le permet.
+   * - Étagères de langue (`lang-selection`, `lang-*`) : max 2 épisodes/émission (round-robin)
+   *   et masquage sur l'accueil si la langue n'a qu'une seule émission (variété insuffisante).
+   * - Autres étagères EPISODE_ROW automatiques : 1 épisode max par émission si >= 4 émissions,
+   *   sinon 2 max, plafonné à 8 cartes.
+   */
+  static deduplicateAndDiversifyHomeSections(
+    sections: RecommendationSectionDto[],
+    trending: Array<{ id?: string }> = []
+  ): void {
+    const seenHomePodcastIds = new Set<string>();
+    const topTrendingIds = new Set(
+      (trending || [])
+        .slice(0, 8)
+        .map((p) => p?.id)
+        .filter((id): id is string => Boolean(id))
+    );
+    const discoveryPodcastSlugs = new Set(["voices-discover", "discover-podcasts"]);
+    const protectedEpisodeSlugs = new Set(["continue-listening", "new-from-follows", "editorial-selection"]);
+
+    for (const section of sections) {
+      if (!section.items || section.items.length === 0) continue;
+
+      if (section.type === "PODCAST_ROW") {
+        if (section.sourceMode === "MANUAL") {
+          for (const item of section.items) {
+            if (item.podcast?.id) seenHomePodcastIds.add(item.podcast.id);
+          }
+          continue;
+        }
+
+        const deduped = section.items.filter((item) => {
+          const pid = item.podcast?.id;
+          return !pid || !seenHomePodcastIds.has(pid);
+        });
+
+        let selected = deduped;
+        if (discoveryPodcastSlugs.has(section.slug) && topTrendingIds.size > 0) {
+          const nonTrending = deduped.filter((item) => {
+            const pid = item.podcast?.id;
+            return !pid || !topTrendingIds.has(pid);
+          });
+          if (nonTrending.length >= 4) {
+            selected = nonTrending;
+          } else if (nonTrending.length > 0) {
+            const nonTrendingIds = new Set(nonTrending.map((i) => i.podcast?.id));
+            selected = [
+              ...nonTrending,
+              ...deduped.filter((i) => i.podcast?.id && !nonTrendingIds.has(i.podcast.id)),
+            ];
+          }
+        }
+
+        selected = selected.slice(0, 8).map((item, idx) => ({ ...item, position: idx }));
+        for (const item of selected) {
+          if (item.podcast?.id) seenHomePodcastIds.add(item.podcast.id);
+        }
+        section.items = selected;
+        continue;
+      }
+
+      if (section.type === "EPISODE_ROW" && section.sourceMode === "AUTOMATIC" && !protectedEpisodeSlugs.has(section.slug)) {
+        const isLanguageSection = section.slug === "lang-selection" || section.slug.startsWith("lang-");
+        const distinctPodcasts = new Set(
+          section.items
+            .map((item) => item.episode?.podcastId || item.episode?.podcast?.id)
+            .filter((id): id is string => Boolean(id))
+        );
+
+        if (isLanguageSection) {
+          // Ne pas exposer sur l'accueil une section langue quasi mono-émission (< 2 émissions distinctes)
+          if (distinctPodcasts.size < 2) {
+            section.items = [];
+            continue;
+          }
+          const maxPerShow = distinctPodcasts.size >= 6 ? 1 : 2;
+          const capped = this.capEpisodesPerPodcastRoundRobin(
+            section.items.map((item) => ({
+              ...item,
+              podcastId: item.episode?.podcastId || item.episode?.podcast?.id,
+            })),
+            maxPerShow,
+            8
+          );
+          section.items = capped.map(({ podcastId: _pid, ...item }, idx) => ({ ...item, position: idx }));
+        } else {
+          const maxPerShow = distinctPodcasts.size >= 4 ? 1 : 2;
+          const capped = this.capEpisodesPerPodcastRoundRobin(
+            section.items.map((item) => ({
+              ...item,
+              podcastId: item.episode?.podcastId || item.episode?.podcast?.id,
+            })),
+            maxPerShow,
+            8
+          );
+          section.items = capped.map(({ podcastId: _pid, ...item }, idx) => ({ ...item, position: idx }));
+        }
+      }
+    }
   }
 
   /**

@@ -1,5 +1,6 @@
 import { prisma } from "../../config/prisma.js";
 import { getEffectiveEpisodeLanguageCodes } from "../../utils/language.js";
+import { cleanDisplayTitle, sanitizeHeroSlideOutput } from "../../utils/text.js";
 
 export type HeroSlide = {
   kind: "resume" | "for_you" | "most_listened" | "top_rated" | "popular" | "new";
@@ -197,7 +198,7 @@ export class HeroService {
         let reason = "";
         if (followed.has(e.podcastId)) {
           score += 8;
-          reason = `Nouvel épisode de ${e.podcast?.name || "votre émission"}`;
+          reason = `Nouvel épisode de ${cleanDisplayTitle(e.podcast?.name || "votre émission")}`;
         }
         if (topicPodcasts.has(e.podcastId)) {
           score += 4;
@@ -234,6 +235,44 @@ export class HeroService {
       excludedPodcastIds,
       completedEpisodeIds,
     };
+  }
+
+  /**
+   * Détecte un épisode de série/cours numéroté peu représentatif pour un bandeau Hero
+   * (ex: "Lesson 42 | Sheikh...", "Cours 18", "Leçon #25", "Dars 42", "Tafsir 30").
+   */
+  static isSerialLessonEpisode(ep: any): boolean {
+    const rawTitle = typeof ep?.title === "string" ? cleanDisplayTitle(ep.title) : "";
+    if (!rawTitle) return false;
+    // Cours / leçon numéroté (>= 2) : ex "Lesson 42", "Leçon 12", "Cours #8", "Dars 15", "Tafsir 22"
+    if (/\b(?:lesson|le[çc]on|cours|dars|tafsir|s[ée]ance|chapitre|module)\s*#?\s*(?:[2-9]|\d{2,})\b/i.test(rawTitle)) {
+      return true;
+    }
+    // Partie / épisode avancé dans une série numérotée (ex: "Part 14", "#42", "EP 42 |")
+    if (/\b(?:part(?:ie)?|pt\.?)\s*#?\s*(?:[5-9]|\d{2,})\b/i.test(rawTitle)) {
+      return true;
+    }
+    if (typeof ep?.episodeNumber === "number" && ep.episodeNumber >= 15 && /\b(?:lesson|le[çc]on|cours|dars|tafsir|sheikh|imam|ustaz)\b/i.test(rawTitle)) {
+      return true;
+    }
+    return false;
+  }
+
+  private static hasArtwork(ep: any): boolean {
+    return Boolean(ep?.cover || ep?.effectiveCover || ep?.podcast?.cover);
+  }
+
+  private static heroTier(ep: any): number {
+    // 0 = idéal (pas un cours numéroté + pochette présente)
+    // 1 = pas un cours numéroté, sans pochette
+    // 2 = cours/leçon numéroté avec pochette (repli uniquement)
+    // 3 = cours/leçon numéroté sans pochette (dernier recours)
+    const isLesson = this.isSerialLessonEpisode(ep);
+    const artwork = this.hasArtwork(ep);
+    if (!isLesson && artwork) return 0;
+    if (!isLesson && !artwork) return 1;
+    if (isLesson && artwork) return 2;
+    return 3;
   }
 
   static async build(
@@ -311,7 +350,13 @@ export class HeroService {
       if (kind === "resume") continue;
       // Keep personalization focused on the highest scoring candidates.
       if (kind === "for_you") queues[kind] = queue.slice(0, 12);
-      queues[kind].sort((a, b) => hash(a.episode.id) - hash(b.episode.id));
+      // Privilégier les émissions/épisodes représentatifs avec pochette propre avant les cours numérotés,
+      // tout en préservant la rotation déterministe par seed à l'intérieur de chaque niveau.
+      queues[kind].sort((a, b) => {
+        const tierDiff = this.heroTier(a.episode) - this.heroTier(b.episode);
+        if (tierDiff !== 0) return tierDiff;
+        return hash(a.episode.id) - hash(b.episode.id);
+      });
     }
     const previous = new Set(options.previousIds || []);
 
@@ -360,6 +405,6 @@ export class HeroService {
       }
     }
 
-    return slides;
+    return slides.map((s) => sanitizeHeroSlideOutput(s));
   }
 }

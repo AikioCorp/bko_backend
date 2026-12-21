@@ -1,4 +1,5 @@
 import { prisma } from "../config/prisma.js";
+import { sanitizeEpisodeOutput, sanitizePodcastOutput } from "./text.js";
 
 export class LanguageValidationError extends Error {
   constructor(
@@ -382,11 +383,11 @@ export function formatPodcastLanguages<T extends Record<string, any> | null | un
     }
   }
 
-  return {
+  return sanitizePodcastOutput({
     ...podcast,
     languages,
     languageCodes,
-  };
+  });
 }
 
 /**
@@ -428,12 +429,12 @@ export function formatEpisodeLanguages<T extends Record<string, any> | null | un
     }
   }
 
-  return {
+  return sanitizeEpisodeOutput({
     ...episode,
     ...(episode.podcast ? { podcast: formatPodcastLanguages(episode.podcast) } : {}),
     languages,
     languageCodes,
-  };
+  });
 }
 
 /**
