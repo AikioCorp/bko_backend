@@ -68,6 +68,54 @@ export class ClipController {
     }
   }
 
+  static async listComments(req: Request, res: Response) {
+    try {
+      const viewer = (req as AuthenticatedRequest).user;
+      const result = await ClipService.listClipComments(req.params.id, req.query, viewer);
+      return sendSuccess(res, result);
+    } catch (err) {
+      return handleClipError(res, err);
+    }
+  }
+
+  static async createComment(req: AuthenticatedRequest, res: Response) {
+    try {
+      if (!req.user) return sendError(res, "Non autorisé", "UNAUTHORIZED", 401);
+      const result = await ClipService.createClipComment(req.params.id, req.user, req.body);
+      return sendSuccess(res, result, null, 201);
+    } catch (err) {
+      return handleClipError(res, err);
+    }
+  }
+
+  static async toggleCommentLike(req: AuthenticatedRequest, res: Response) {
+    try {
+      if (!req.user) return sendError(res, "Non autorisé", "UNAUTHORIZED", 401);
+      const result = await ClipService.toggleClipCommentLike(
+        req.params.clipId,
+        req.params.commentId,
+        req.user.id
+      );
+      return sendSuccess(res, result);
+    } catch (err) {
+      return handleClipError(res, err);
+    }
+  }
+
+  static async deleteComment(req: AuthenticatedRequest, res: Response) {
+    try {
+      if (!req.user) return sendError(res, "Non autorisé", "UNAUTHORIZED", 401);
+      const result = await ClipService.deleteClipComment(
+        req.params.clipId,
+        req.params.commentId,
+        req.user
+      );
+      return sendSuccess(res, result);
+    } catch (err) {
+      return handleClipError(res, err);
+    }
+  }
+
   // --- ADMIN ---
 
   static async adminList(req: AuthenticatedRequest, res: Response) {

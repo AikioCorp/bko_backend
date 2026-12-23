@@ -31,11 +31,32 @@ export interface ClipDTO {
   durationSeconds: number;
   viewsCount: number;
   likesCount: number;
+  commentsCount: number;
   liked: boolean;
   isFeatured: boolean;
   publishedAt: string;
   podcast: ClipPodcastDTO | null;
   episode: ClipEpisodeDTO | null;
+}
+
+export interface ClipCommentAuthorDTO {
+  id: string;
+  name: string;
+  avatar: string | null;
+}
+
+export interface ClipCommentDTO {
+  id: string;
+  clipId: string;
+  parentId: string | null;
+  content: string;
+  likesCount: number;
+  liked: boolean;
+  repliesCount: number;
+  replies: ClipCommentDTO[];
+  canDelete: boolean;
+  createdAt: string;
+  author: ClipCommentAuthorDTO;
 }
 
 export interface ManageClipDTO extends ClipDTO {
@@ -189,6 +210,7 @@ export function formatClipDTO(clip: any, liked = false): ClipDTO {
     durationSeconds: Number(clip.durationSeconds || 0),
     viewsCount: Number(clip.viewsCount || 0),
     likesCount: Number(clip.likesCount || 0),
+    commentsCount: Number(clip.commentsCount || 0),
     liked: Boolean(liked),
     isFeatured: Boolean(clip.isFeatured),
     publishedAt,
@@ -213,5 +235,60 @@ export function formatManageClipDTO(clip: any, liked = false): ManageClipDTO {
       clip.updatedAt instanceof Date
         ? clip.updatedAt.toISOString()
         : new Date(clip.updatedAt || Date.now()).toISOString(),
+  };
+}
+
+const MODERATOR_ROLES = new Set(["ADMIN", "SUPER_ADMIN", "MODERATOR", "MODERATEUR"]);
+
+export function isClipCommentModerator(roles?: string[] | null): boolean {
+  if (!Array.isArray(roles)) return false;
+  return roles.some((role) => MODERATOR_ROLES.has(String(role).toUpperCase()));
+}
+
+export function formatClipCommentDTO(
+  comment: any,
+  options?: {
+    likedIds?: Set<string>;
+    viewer?: { id?: string; roles?: string[] } | null;
+  }
+): ClipCommentDTO {
+  const likedIds = options?.likedIds;
+  const viewer = options?.viewer;
+  const isMod = isClipCommentModerator(viewer?.roles);
+  const canDelete = Boolean(viewer?.id && (comment.userId === viewer.id || isMod));
+
+  const rawReplies = Array.isArray(comment.replies) ? comment.replies : [];
+  const replies: ClipCommentDTO[] = rawReplies.map((reply: any) =>
+    formatClipCommentDTO(reply, { likedIds, viewer })
+  );
+
+  const repliesCount =
+    typeof comment._count?.replies === "number" ? comment._count.replies : replies.length;
+
+  const createdAt =
+    comment.createdAt instanceof Date
+      ? comment.createdAt.toISOString()
+      : new Date(comment.createdAt || Date.now()).toISOString();
+
+  const user = comment.user || comment.author || {};
+  const authorName =
+    String(user.fullName || user.name || user.username || "").trim() || "Utilisateur";
+
+  return {
+    id: comment.id,
+    clipId: comment.clipId,
+    parentId: comment.parentId ?? null,
+    content: String(comment.content ?? ""),
+    likesCount: Number(comment.likesCount || 0),
+    liked: Boolean(likedIds?.has(comment.id)),
+    repliesCount,
+    replies,
+    canDelete,
+    createdAt,
+    author: {
+      id: user.id || comment.userId,
+      name: authorName,
+      avatar: user.avatar ?? null,
+    },
   };
 }

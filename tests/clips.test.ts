@@ -191,6 +191,7 @@ test("formatClipDTO respecte le contrat JSON exact et nettoie les entités HTML"
       durationSeconds: 58,
       viewsCount: 120,
       likesCount: 14,
+      commentsCount: 5,
       isFeatured: true,
       publishedAt: new Date("2026-12-22T08:00:00.000Z"),
       podcast: {
@@ -229,6 +230,7 @@ test("formatClipDTO respecte le contrat JSON exact et nettoie les entités HTML"
     durationSeconds: 58,
     viewsCount: 120,
     likesCount: 14,
+    commentsCount: 5,
     liked: true,
     isFeatured: true,
     publishedAt: "2026-12-22T08:00:00.000Z",
@@ -772,4 +774,320 @@ test("YouTubeWorkerService synchronise la playlist UUSH des Shorts en Clip sans 
     (YouTubeWorkerService as any).processVideoItem = saved.processVideoItem;
     prisma.clip.upsert = saved.clipUpsert;
   }
+});
+
+test("ClipService.createClipComment crée un commentaire, aplatit les réponses à 1 niveau et incrémente commentsCount", async () => {
+  let commentsCount = 0;
+  let seq = 0;
+  const stored = new Map<string, any>();
+
+  const fakeTx: any = {
+    clip: {
+      findFirst: async ({ where }: any) =>
+        where.id === "clip_1" ? { id: "clip_1" } : null,
+      update: async ({ data }: any) => {
+        if (data.commentsCount?.increment) {
+          commentsCount += data.commentsCount.increment;
+        }
+        return { commentsCount };
+      },
+    },
+    clipComment: {
+      findUnique: async ({ where }: any) => stored.get(where.id) ?? null,
+      create: async ({ data }: any) => {
+        seq += 1;
+        const row = {
+          id: `cmt_${seq}`,
+          clipId: data.clipId,
+          userId: data.userId,
+          parentId: data.parentId ?? null,
+          content: data.content,
+          likesCount: 0,
+          createdAt: new Date("2026-12-23T12:00:00.000Z"),
+          user: {
+            id: data.userId,
+            fullName: data.userId === "user_1" ? "Amina Diallo" : "Moussa Traoré",
+            username: null,
+            avatar: "https://cdn.example.com/avatar.jpg",
+          },
+        };
+        stored.set(row.id, row);
+        return row;
+      },
+    },
+  };
+
+  const fakeDb: any = {
+    $transaction: async (fn: any) => fn(fakeTx),
+  };
+
+  // 1. Commentaire racine
+  const rootRes = await ClipService.createClipComment(
+    "clip_1",
+    { id: "user_1", roles: ["USER"] },
+    { content: "  Super extrait !  " },
+    fakeDb
+  );
+  assert.equal(rootRes.commentsCount, 1);
+  assert.equal(rootRes.comment.id, "cmt_1");
+  assert.equal(rootRes.comment.parentId, null);
+  assert.equal(rootRes.comment.content, "Super extrait !");
+  assert.equal(rootRes.comment.canDelete, true);
+  assert.deepEqual(rootRes.comment.author, {
+    id: "user_1",
+    name: "Amina Diallo",
+    avatar: "https://cdn.example.com/avatar.jpg",
+  });
+
+  // 2. Réponse au commentaire racine
+  const reply1 = await ClipService.createClipComment(
+    "clip_1",
+    { id: "user_2", roles: ["USER"] },
+    { content: "Totalement d'accord", parentId: "cmt_1" },
+    fakeDb
+  );
+  assert.equal(reply1.commentsCount, 2);
+  assert.equal(reply1.comment.id, "cmt_2");
+  assert.equal(reply1.comment.parentId, "cmt_1");
+
+  // 3. Réponse à une réponse -> rattachée au commentaire racine (1 niveau façon TikTok)
+  const reply2 = await ClipService.createClipComment(
+    "clip_1",
+    { id: "user_1", roles: ["USER"] },
+    { content: "Merci !", parentId: "cmt_2" },
+    fakeDb
+  );
+  assert.equal(reply2.commentsCount, 3);
+  assert.equal(reply2.comment.parentId, "cmt_1");
+
+  // 4. Parent d'un autre clip -> 400
+  stored.set("other_cmt", { id: "other_cmt", clipId: "clip_other", parentId: null });
+  await assert.rejects(
+    () =>
+      ClipService.createClipComment(
+        "clip_1",
+        { id: "user_1", roles: ["USER"] },
+        { content: "Mauvais parent", parentId: "other_cmt" },
+        fakeDb
+      ),
+    (err: any) => err instanceof ClipServiceError && err.code === "COMMENT_PARENT_MISMATCH" && err.statusCode === 400
+  );
+
+  // 5. Contenu vide -> erreur Zod
+  await assert.rejects(
+    () => ClipService.createClipComment("clip_1", { id: "user_1", roles: ["USER"] }, { content: "   " }, fakeDb)
+  );
+});
+
+test("ClipService.listClipComments retourne commentaires racines, réponses, liked et canDelete", async () => {
+  const rows = [
+    {
+      id: "cmt_root_1",
+      clipId: "clip_1",
+      userId: "user_1",
+      parentId: null,
+      content: "Premier avis",
+      likesCount: 5,
+      createdAt: new Date("2026-12-23T10:00:00.000Z"),
+      user: { id: "user_1", fullName: "Amina", username: "amina", avatar: null },
+      _count: { replies: 1 },
+      replies: [
+        {
+          id: "cmt_reply_1",
+          clipId: "clip_1",
+          userId: "user_2",
+          parentId: "cmt_root_1",
+          content: "Réponse 1",
+          likesCount: 2,
+          createdAt: new Date("2026-12-23T10:05:00.000Z"),
+          user: { id: "user_2", fullName: "Moussa", username: "moussa", avatar: "https://cdn.example.com/m.jpg" },
+        },
+      ],
+    },
+    {
+      id: "cmt_root_2",
+      clipId: "clip_1",
+      userId: "user_3",
+      parentId: null,
+      content: "Deuxième avis",
+      likesCount: 0,
+      createdAt: new Date("2026-12-23T09:00:00.000Z"),
+      user: { id: "user_3", fullName: "Fatou", username: "fatou", avatar: null },
+      _count: { replies: 0 },
+      replies: [],
+    },
+  ];
+
+  const fakeDb: any = {
+    clip: {
+      findFirst: async ({ where }: any) => (where.id === "clip_1" ? { id: "clip_1" } : null),
+    },
+    clipComment: {
+      findMany: async () => rows,
+      count: async () => 3,
+    },
+    clipCommentLike: {
+      findMany: async () => [{ commentId: "cmt_reply_1" }],
+    },
+  };
+
+  const res = await ClipService.listClipComments(
+    "clip_1",
+    { limit: "1" },
+    { id: "user_1", roles: ["USER"] },
+    fakeDb
+  );
+  assert.equal(res.total, 3);
+  assert.equal(res.items.length, 1);
+  assert.equal(res.nextCursor, "cmt_root_1");
+  assert.equal(res.items[0].canDelete, true);
+  assert.equal(res.items[0].liked, false);
+  assert.equal(res.items[0].repliesCount, 1);
+  assert.equal(res.items[0].replies.length, 1);
+  assert.equal(res.items[0].replies[0].liked, true);
+  assert.equal(res.items[0].replies[0].canDelete, false);
+
+  // Un modérateur peut supprimer n'importe quel commentaire
+  const modRes = await ClipService.listClipComments(
+    "clip_1",
+    { limit: "1" },
+    { id: "mod_1", roles: ["MODERATEUR"] },
+    fakeDb
+  );
+  assert.equal(modRes.items[0].canDelete, true);
+  assert.equal(modRes.items[0].replies[0].canDelete, true);
+});
+
+test("ClipService.toggleClipCommentLike bascule le like en transaction et met à jour likesCount", async () => {
+  let likedInDb = false;
+  let likesCount = 2;
+
+  const fakeTx: any = {
+    clipComment: {
+      findFirst: async ({ where }: any) =>
+        where.id === "cmt_1" && where.clipId === "clip_1" ? { id: "cmt_1", likesCount } : null,
+      update: async ({ data }: any) => {
+        if (typeof data.likesCount === "number") {
+          likesCount = data.likesCount;
+        } else if (data.likesCount?.increment) {
+          likesCount += data.likesCount.increment;
+        }
+        return { likesCount };
+      },
+    },
+    clipCommentLike: {
+      findUnique: async () => (likedInDb ? { id: "cl_1" } : null),
+      create: async () => {
+        likedInDb = true;
+        return { id: "cl_1" };
+      },
+      delete: async () => {
+        likedInDb = false;
+        return { id: "cl_1" };
+      },
+    },
+  };
+
+  const fakeDb: any = {
+    $transaction: async (fn: any) => fn(fakeTx),
+  };
+
+  const first = await ClipService.toggleClipCommentLike("clip_1", "cmt_1", "user_1", fakeDb);
+  assert.deepEqual(first, { liked: true, likesCount: 3 });
+
+  const second = await ClipService.toggleClipCommentLike("clip_1", "cmt_1", "user_1", fakeDb);
+  assert.deepEqual(second, { liked: false, likesCount: 2 });
+
+  await assert.rejects(
+    () => ClipService.toggleClipCommentLike("clip_1", "missing", "user_1", fakeDb),
+    (err: any) => err instanceof ClipServiceError && err.statusCode === 404
+  );
+});
+
+test("ClipService.deleteClipComment vérifie auteur/admin et resynchronise commentsCount après cascade", async () => {
+  const comments = new Map<string, { id: string; clipId: string; userId: string; parentId: string | null }>([
+    ["cmt_root", { id: "cmt_root", clipId: "clip_1", userId: "author_1", parentId: null }],
+    ["cmt_reply", { id: "cmt_reply", clipId: "clip_1", userId: "other_2", parentId: "cmt_root" }],
+    ["cmt_other", { id: "cmt_other", clipId: "clip_1", userId: "other_3", parentId: null }],
+  ]);
+  let clipCommentsCount = 3;
+
+  const fakeTx: any = {
+    clipComment: {
+      findFirst: async ({ where }: any) => {
+        const c = comments.get(where.id);
+        return c && c.clipId === where.clipId ? c : null;
+      },
+      delete: async ({ where }: any) => {
+        comments.delete(where.id);
+        // Simule ON DELETE CASCADE sur les réponses
+        for (const [key, val] of comments.entries()) {
+          if (val.parentId === where.id) comments.delete(key);
+        }
+        return { id: where.id };
+      },
+      count: async ({ where }: any) =>
+        Array.from(comments.values()).filter((c) => c.clipId === where.clipId).length,
+    },
+    clip: {
+      update: async ({ data }: any) => {
+        clipCommentsCount = data.commentsCount;
+        return { commentsCount: clipCommentsCount };
+      },
+    },
+  };
+
+  const fakeDb: any = {
+    $transaction: async (fn: any) => fn(fakeTx),
+  };
+
+  // Un autre utilisateur non-admin ne peut pas supprimer -> 403
+  await assert.rejects(
+    () => ClipService.deleteClipComment("clip_1", "cmt_root", { id: "intruder", roles: ["USER"] }, fakeDb),
+    (err: any) => err instanceof ClipServiceError && err.statusCode === 403
+  );
+
+  // L'auteur supprime son commentaire racine (cascade sur cmt_reply) -> reste 1 commentaire
+  const authorDel = await ClipService.deleteClipComment(
+    "clip_1",
+    "cmt_root",
+    { id: "author_1", roles: ["USER"] },
+    fakeDb
+  );
+  assert.deepEqual(authorDel, { deleted: true, commentsCount: 1 });
+  assert.equal(clipCommentsCount, 1);
+
+  // Un admin supprime le commentaire d'un autre utilisateur -> reste 0
+  const adminDel = await ClipService.deleteClipComment(
+    "clip_1",
+    "cmt_other",
+    { id: "admin_1", roles: ["ADMIN"] },
+    fakeDb
+  );
+  assert.deepEqual(adminDel, { deleted: true, commentsCount: 0 });
+  assert.equal(clipCommentsCount, 0);
+});
+
+test("clipRouter expose les routes de commentaires Clips avec les bons middlewares", () => {
+  const routes = clipRouter.stack
+    .filter((layer: any) => layer.route)
+    .map((layer: any) => ({
+      path: layer.route.path,
+      methods: Object.keys(layer.route.methods),
+      handlers: layer.route.stack.map((s: any) => s.name),
+    }));
+
+  const getComments = routes.find((r) => r.path === "/clips/:id/comments" && r.methods.includes("get"));
+  const postComment = routes.find((r) => r.path === "/clips/:id/comments" && r.methods.includes("post"));
+  const likeComment = routes.find(
+    (r) => r.path === "/clips/:clipId/comments/:commentId/like" && r.methods.includes("post")
+  );
+  const deleteComment = routes.find(
+    (r) => r.path === "/clips/:clipId/comments/:commentId" && r.methods.includes("delete")
+  );
+
+  assert.ok(getComments?.handlers.includes("optionalAuthenticateToken"));
+  assert.ok(postComment?.handlers.includes("authenticateToken"));
+  assert.ok(likeComment?.handlers.includes("authenticateToken"));
+  assert.ok(deleteComment?.handlers.includes("authenticateToken"));
 });

@@ -18,6 +18,22 @@ const clipViewLimiter = rateLimit({
   },
 });
 
+const clipCommentLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: process.env.NODE_ENV === "production" ? 15 : 300,
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: (req) => `clip-comment:${(req as any).user?.id || req.ip}:${req.params.id}`,
+  validate: { keyGeneratorIpFallback: false },
+  message: {
+    success: false,
+    error: {
+      code: "TOO_MANY_REQUESTS",
+      message: "Trop de commentaires envoyés en peu de temps. Réessayez dans un instant.",
+    },
+  },
+});
+
 export const clipRouter = Router();
 
 // --- CLIPS PUBLICS (/api/v1/clips) ---
@@ -26,6 +42,23 @@ clipRouter.delete("/clips/seen", authenticateToken, ClipController.clearSeen);
 clipRouter.get("/clips/:id", optionalAuthenticateToken, ClipController.getPublicById);
 clipRouter.post("/clips/:id/view", clipViewLimiter, optionalAuthenticateToken, ClipController.recordView);
 clipRouter.post("/clips/:id/like", authenticateToken, ClipController.toggleLike);
+clipRouter.get("/clips/:id/comments", optionalAuthenticateToken, ClipController.listComments);
+clipRouter.post(
+  "/clips/:id/comments",
+  authenticateToken,
+  clipCommentLimiter,
+  ClipController.createComment
+);
+clipRouter.post(
+  "/clips/:clipId/comments/:commentId/like",
+  authenticateToken,
+  ClipController.toggleCommentLike
+);
+clipRouter.delete(
+  "/clips/:clipId/comments/:commentId",
+  authenticateToken,
+  ClipController.deleteComment
+);
 
 // --- CLIPS ADMIN (/api/v1/admin/clips) ---
 clipRouter.get("/admin/clips", authenticateToken, requirePermission("catalog.view"), ClipController.adminList);

@@ -5,9 +5,12 @@ import { StorageFactory } from "../../services/storage/storage.factory.js";
 import { cleanDisplayTitle, decodeHtmlEntities } from "../../utils/text.js";
 import {
   buildYouTubeThumbnailUrl,
+  ClipCommentDTO,
   ClipDTO,
+  formatClipCommentDTO,
   formatClipDTO,
   formatManageClipDTO,
+  isClipCommentModerator,
   ManageClipDTO,
   parseYouTubeVideoId,
 } from "./clip.utils.js";
@@ -188,6 +191,29 @@ export const clipUploadUrlSchema = z
     message: "Le type MIME (mimeType ou contentType) est obligatoire.",
     path: ["mimeType"],
   });
+
+const clipCommentAuthorSelect = {
+  id: true,
+  fullName: true,
+  username: true,
+  avatar: true,
+} as const;
+
+const MAX_REPLIES_PER_ROOT_COMMENT = 20;
+
+export const listClipCommentsQuerySchema = z.object({
+  limit: z.coerce.number().int().min(1).max(50).default(20),
+  cursor: z.string().trim().min(1).optional(),
+});
+
+export const createClipCommentSchema = z.object({
+  content: z
+    .string()
+    .trim()
+    .min(1, "Le commentaire ne peut pas être vide.")
+    .max(1000, "Le commentaire ne peut pas dépasser 1000 caractères."),
+  parentId: z.string().trim().min(1).nullable().optional(),
+});
 
 export type CreateClipInput = z.infer<typeof createClipSchema>;
 export type UpdateClipInput = z.infer<typeof updateClipSchema>;
@@ -398,6 +424,231 @@ export class ClipService {
         select: { likesCount: true },
       });
       return { liked: true, likesCount: updated.likesCount };
+    });
+  }
+
+  /**
+   * Liste paginée par curseur des commentaires racines d'un clip publié,
+   * avec leurs réponses (1 niveau, max 20 par racine) et l'état `liked` / `canDelete`.
+   */
+  static async listClipComments(
+    clipId: string,
+    rawQuery: unknown,
+    viewer?: { id?: string; roles?: string[] } | null,
+    db: PrismaClient = prisma
+  ): Promise<{ items: ClipCommentDTO[]; nextCursor: string | null; total: number }> {
+    const query = listClipCommentsQuerySchema.parse(rawQuery || {});
+
+    const clip = await db.clip.findFirst({
+      where: { id: clipId, status: "PUBLISHED" },
+      select: { id: true },
+    });
+    if (!clip) {
+      throw new ClipServiceError("Clip introuvable.", "CLIP_NOT_FOUND", 404);
+    }
+
+    const [rows, total] = await Promise.all([
+      db.clipComment.findMany({
+        where: { clipId, parentId: null },
+        include: {
+          user: { select: clipCommentAuthorSelect },
+          replies: {
+            include: { user: { select: clipCommentAuthorSelect } },
+            orderBy: [{ createdAt: "asc" }, { id: "asc" }],
+            take: MAX_REPLIES_PER_ROOT_COMMENT,
+          },
+          _count: { select: { replies: true } },
+        },
+        orderBy: [{ likesCount: "desc" }, { createdAt: "desc" }, { id: "desc" }],
+        take: query.limit + 1,
+        ...(query.cursor ? { cursor: { id: query.cursor }, skip: 1 } : {}),
+      }),
+      db.clipComment.count({ where: { clipId } }),
+    ]);
+
+    const hasMore = rows.length > query.limit;
+    const pageRows = hasMore ? rows.slice(0, query.limit) : rows;
+    const nextCursor = hasMore ? pageRows[pageRows.length - 1].id : null;
+
+    let likedIds = new Set<string>();
+    if (viewer?.id && pageRows.length > 0) {
+      const allIds: string[] = [];
+      for (const root of pageRows) {
+        allIds.push(root.id);
+        if (Array.isArray(root.replies)) {
+          for (const reply of root.replies) {
+            allIds.push(reply.id);
+          }
+        }
+      }
+      if (allIds.length > 0) {
+        const likes = await db.clipCommentLike.findMany({
+          where: { userId: viewer.id, commentId: { in: allIds } },
+          select: { commentId: true },
+        });
+        likedIds = new Set(likes.map((l) => l.commentId));
+      }
+    }
+
+    return {
+      items: pageRows.map((row) => formatClipCommentDTO(row, { likedIds, viewer })),
+      nextCursor,
+      total,
+    };
+  }
+
+  /**
+   * Crée un commentaire (ou une réponse rattachée au commentaire racine sur 1 niveau)
+   * et incrémente `Clip.commentsCount` en transaction.
+   */
+  static async createClipComment(
+    clipId: string,
+    viewer: { id: string; roles?: string[] },
+    rawInput: unknown,
+    db: PrismaClient = prisma
+  ): Promise<{ comment: ClipCommentDTO; commentsCount: number }> {
+    const input = createClipCommentSchema.parse(rawInput || {});
+
+    const result = await db.$transaction(async (tx) => {
+      const clip = await tx.clip.findFirst({
+        where: { id: clipId, status: "PUBLISHED" },
+        select: { id: true },
+      });
+      if (!clip) {
+        throw new ClipServiceError("Clip introuvable.", "CLIP_NOT_FOUND", 404);
+      }
+
+      let resolvedParentId: string | null = null;
+      if (input.parentId) {
+        const parent = await tx.clipComment.findUnique({
+          where: { id: input.parentId },
+          select: { id: true, clipId: true, parentId: true },
+        });
+        if (!parent) {
+          throw new ClipServiceError("Commentaire parent introuvable.", "CLIP_COMMENT_NOT_FOUND", 404);
+        }
+        if (parent.clipId !== clipId) {
+          throw new ClipServiceError(
+            "Le commentaire parent n'appartient pas à ce clip.",
+            "COMMENT_PARENT_MISMATCH",
+            400
+          );
+        }
+        // 1 niveau propre façon TikTok : si on répond à une réponse, on rattache au commentaire racine.
+        resolvedParentId = parent.parentId || parent.id;
+      }
+
+      const created = await tx.clipComment.create({
+        data: {
+          clipId,
+          userId: viewer.id,
+          parentId: resolvedParentId,
+          content: input.content,
+        },
+        include: {
+          user: { select: clipCommentAuthorSelect },
+        },
+      });
+
+      const updatedClip = await tx.clip.update({
+        where: { id: clipId },
+        data: { commentsCount: { increment: 1 } },
+        select: { commentsCount: true },
+      });
+
+      return { created, commentsCount: updatedClip.commentsCount };
+    });
+
+    return {
+      comment: formatClipCommentDTO(result.created, { viewer }),
+      commentsCount: result.commentsCount,
+    };
+  }
+
+  /**
+   * Toggle atomique du like sur un commentaire de clip.
+   */
+  static async toggleClipCommentLike(
+    clipId: string,
+    commentId: string,
+    userId: string,
+    db: PrismaClient = prisma
+  ): Promise<{ liked: boolean; likesCount: number }> {
+    return db.$transaction(async (tx) => {
+      const comment = await tx.clipComment.findFirst({
+        where: { id: commentId, clipId },
+        select: { id: true, likesCount: true },
+      });
+      if (!comment) {
+        throw new ClipServiceError("Commentaire introuvable.", "CLIP_COMMENT_NOT_FOUND", 404);
+      }
+
+      const existing = await tx.clipCommentLike.findUnique({
+        where: { commentId_userId: { commentId, userId } },
+        select: { id: true },
+      });
+
+      if (existing) {
+        await tx.clipCommentLike.delete({
+          where: { commentId_userId: { commentId, userId } },
+        });
+        const nextCount = Math.max(0, comment.likesCount - 1);
+        const updated = await tx.clipComment.update({
+          where: { id: commentId },
+          data: { likesCount: nextCount },
+          select: { likesCount: true },
+        });
+        return { liked: false, likesCount: updated.likesCount };
+      }
+
+      await tx.clipCommentLike.create({
+        data: { commentId, userId },
+      });
+      const updated = await tx.clipComment.update({
+        where: { id: commentId },
+        data: { likesCount: { increment: 1 } },
+        select: { likesCount: true },
+      });
+      return { liked: true, likesCount: updated.likesCount };
+    });
+  }
+
+  /**
+   * Supprime un commentaire (auteur ou admin/modérateur), cascade sur ses réponses
+   * et resynchronise `Clip.commentsCount` en transaction.
+   */
+  static async deleteClipComment(
+    clipId: string,
+    commentId: string,
+    viewer: { id: string; roles?: string[] },
+    db: PrismaClient = prisma
+  ): Promise<{ deleted: true; commentsCount: number }> {
+    return db.$transaction(async (tx) => {
+      const comment = await tx.clipComment.findFirst({
+        where: { id: commentId, clipId },
+        select: { id: true, userId: true },
+      });
+      if (!comment) {
+        throw new ClipServiceError("Commentaire introuvable.", "CLIP_COMMENT_NOT_FOUND", 404);
+      }
+
+      if (comment.userId !== viewer.id && !isClipCommentModerator(viewer.roles)) {
+        throw new ClipServiceError(
+          "Vous n'êtes pas autorisé à supprimer ce commentaire.",
+          "FORBIDDEN",
+          403
+        );
+      }
+
+      await tx.clipComment.delete({ where: { id: commentId } });
+      const remaining = await tx.clipComment.count({ where: { clipId } });
+      const updatedClip = await tx.clip.update({
+        where: { id: clipId },
+        data: { commentsCount: remaining },
+        select: { commentsCount: true },
+      });
+
+      return { deleted: true, commentsCount: updatedClip.commentsCount };
     });
   }
 

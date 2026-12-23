@@ -362,9 +362,11 @@ model User {
   downloadSettings       UserDownloadSettings?
 
   // Clips (vidéos courtes verticales)
-  createdClips Clip[]     @relation("UserCreatedClips")
-  clipLikes    ClipLike[]
-  clipViews    ClipView[]
+  createdClips     Clip[]            @relation("UserCreatedClips")
+  clipLikes        ClipLike[]
+  clipViews        ClipView[]
+  clipComments     ClipComment[]
+  clipCommentLikes ClipCommentLike[]
 }
 
 model Role {
@@ -2313,6 +2315,7 @@ model Clip {
   durationSeconds Int            @default(0)
   viewsCount      Int            @default(0)
   likesCount      Int            @default(0)
+  commentsCount   Int            @default(0)
   isFeatured      Boolean        @default(false)
   status          ClipStatus     @default(PUBLISHED)
   publishedAt     DateTime       @default(now())
@@ -2326,6 +2329,7 @@ model Clip {
 
   likes     ClipLike[]
   clipViews ClipView[]
+  comments  ClipComment[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -2357,6 +2361,37 @@ model ClipView {
 
   @@unique([clipId, userId])
   @@index([userId, viewedAt])
+}
+
+model ClipComment {
+  id         String            @id @default(cuid())
+  clipId     String
+  clip       Clip              @relation(fields: [clipId], references: [id], onDelete: Cascade)
+  userId     String
+  user       User              @relation(fields: [userId], references: [id], onDelete: Cascade)
+  parentId   String?
+  parent     ClipComment?      @relation("ClipCommentReplies", fields: [parentId], references: [id], onDelete: Cascade)
+  replies    ClipComment[]     @relation("ClipCommentReplies")
+  content    String            @db.Text
+  likesCount Int               @default(0)
+  likes      ClipCommentLike[]
+  createdAt  DateTime          @default(now())
+  updatedAt  DateTime          @updatedAt
+
+  @@index([clipId, parentId, createdAt])
+  @@index([parentId, createdAt])
+}
+
+model ClipCommentLike {
+  id        String      @id @default(cuid())
+  commentId String
+  comment   ClipComment @relation(fields: [commentId], references: [id], onDelete: Cascade)
+  userId    String
+  user      User        @relation(fields: [userId], references: [id], onDelete: Cascade)
+  createdAt DateTime    @default(now())
+
+  @@unique([commentId, userId])
+  @@index([userId])
 }
 
 
