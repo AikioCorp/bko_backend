@@ -10,6 +10,7 @@ import {
   formatClipCommentDTO,
   formatClipDTO,
   formatManageClipDTO,
+  interleaveClipsByPodcast,
   isClipCommentModerator,
   ManageClipDTO,
   parseYouTubeVideoId,
@@ -258,18 +259,79 @@ export class ClipService {
     const hasQueryExclusion = shouldExcludeSeen || excludeIds.length > 0;
     const needsSeparateUnseenCount = Boolean(userId && !shouldExcludeSeen);
 
-    const [rows, total, totalAvailable, extraUnseenTotal] = await Promise.all([
-      db.clip.findMany({
-        where,
-        include: clipInclude,
-        orderBy: [{ isFeatured: "desc" }, { publishedAt: "desc" }, { id: "desc" }],
-        take: query.limit + 1,
-        ...(query.cursor ? { cursor: { id: query.cursor }, skip: 1 } : {}),
-      }),
-      db.clip.count({ where }),
-      hasQueryExclusion ? db.clip.count({ where: baseWhere }) : Promise.resolve(null),
-      needsSeparateUnseenCount ? db.clip.count({ where: unseenWhere }) : Promise.resolve(null),
-    ]);
+    let pageRows: any[] = [];
+    let total = 0;
+    let totalAvailable: number | null = null;
+    let extraUnseenTotal: number | null = null;
+    let nextCursor: string | null = null;
+
+    if (query.podcastId) {
+      // Filtre sur une émission précise : tri chronologique direct par curseur Prisma.
+      const [rows, countWhere, countAvailable, countUnseen] = await Promise.all([
+        db.clip.findMany({
+          where,
+          include: clipInclude,
+          orderBy: [{ isFeatured: "desc" }, { publishedAt: "desc" }, { id: "desc" }],
+          take: query.limit + 1,
+          ...(query.cursor ? { cursor: { id: query.cursor }, skip: 1 } : {}),
+        }),
+        db.clip.count({ where }),
+        hasQueryExclusion ? db.clip.count({ where: baseWhere }) : Promise.resolve(null),
+        needsSeparateUnseenCount ? db.clip.count({ where: unseenWhere }) : Promise.resolve(null),
+      ]);
+
+      total = countWhere;
+      totalAvailable = countAvailable;
+      extraUnseenTotal = countUnseen;
+
+      const hasMore = rows.length > query.limit;
+      pageRows = hasMore ? rows.slice(0, query.limit) : rows;
+      nextCursor = hasMore ? pageRows[pageRows.length - 1].id : null;
+    } else {
+      // Flux public multi-émissions : sélection légère, alternance round-robin par émission,
+      // découpage déterministe par curseur puis hydratation uniquement de la tranche demandée.
+      const [candidates, countAvailable, countUnseen] = await Promise.all([
+        db.clip.findMany({
+          where,
+          select: {
+            id: true,
+            podcastId: true,
+            isFeatured: true,
+            publishedAt: true,
+          },
+          orderBy: [{ isFeatured: "desc" }, { publishedAt: "desc" }, { id: "desc" }],
+        }),
+        hasQueryExclusion ? db.clip.count({ where: baseWhere }) : Promise.resolve(null),
+        needsSeparateUnseenCount ? db.clip.count({ where: unseenWhere }) : Promise.resolve(null),
+      ]);
+
+      const orderedCandidates = interleaveClipsByPodcast(candidates);
+      total = orderedCandidates.length;
+      totalAvailable = countAvailable;
+      extraUnseenTotal = countUnseen;
+
+      let startIndex = 0;
+      if (query.cursor) {
+        const cursorIndex = orderedCandidates.findIndex((c) => c.id === query.cursor);
+        startIndex = cursorIndex >= 0 ? cursorIndex + 1 : orderedCandidates.length;
+      }
+
+      const pageSlice = orderedCandidates.slice(startIndex, startIndex + query.limit);
+      const hasMore = startIndex + query.limit < orderedCandidates.length;
+      nextCursor = hasMore && pageSlice.length > 0 ? pageSlice[pageSlice.length - 1].id : null;
+
+      if (pageSlice.length > 0) {
+        const pageIds = pageSlice.map((c) => c.id);
+        const hydratedRows = await db.clip.findMany({
+          where: { id: { in: pageIds } },
+          include: clipInclude,
+        });
+        const byId = new Map(hydratedRows.map((row) => [row.id, row]));
+        pageRows = pageIds
+          .map((id) => byId.get(id))
+          .filter((row): row is NonNullable<typeof row> => Boolean(row));
+      }
+    }
 
     const resolvedTotalAvailable = totalAvailable ?? total;
     const resolvedUnseenTotal =
@@ -278,10 +340,6 @@ export class ClipService {
         : shouldExcludeSeen || excludeIds.length > 0
           ? total
           : resolvedTotalAvailable;
-
-    const hasMore = rows.length > query.limit;
-    const pageRows = hasMore ? rows.slice(0, query.limit) : rows;
-    const nextCursor = hasMore ? pageRows[pageRows.length - 1].id : null;
 
     let likedIds = new Set<string>();
     if (userId && pageRows.length > 0) {

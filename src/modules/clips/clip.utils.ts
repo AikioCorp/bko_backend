@@ -68,6 +68,140 @@ export interface ManageClipDTO extends ClipDTO {
   updatedAt: string;
 }
 
+export interface ClipOrderable {
+  id: string;
+  podcastId?: string | null;
+  isFeatured?: boolean | null;
+  publishedAt?: Date | string | null;
+}
+
+function getClipPublishedTime(value: Date | string | null | undefined): number {
+  if (value instanceof Date) {
+    const ms = value.getTime();
+    return Number.isNaN(ms) ? 0 : ms;
+  }
+  if (typeof value === "string" && value.length > 0) {
+    const ms = Date.parse(value);
+    return Number.isNaN(ms) ? 0 : ms;
+  }
+  return 0;
+}
+
+function compareClipOrderableDesc(a: ClipOrderable, b: ClipOrderable): number {
+  const timeDiff = getClipPublishedTime(b.publishedAt) - getClipPublishedTime(a.publishedAt);
+  if (timeDiff !== 0) return timeDiff;
+  if (a.id === b.id) return 0;
+  return b.id > a.id ? 1 : -1;
+}
+
+function interleavePartitionByPodcast<T extends ClipOrderable>(
+  items: T[],
+  avoidFirstPodcastId?: string | null
+): T[] {
+  if (items.length <= 1) return [...items];
+
+  const sorted = [...items].sort(compareClipOrderableDesc);
+  const groupMap = new Map<string, { key: string; isPodcast: boolean; items: T[]; cursor: number }>();
+
+  for (const item of sorted) {
+    const isPodcast = Boolean(item.podcastId);
+    const key = isPodcast ? String(item.podcastId) : `__solo__:${item.id}`;
+    const existing = groupMap.get(key);
+    if (existing) {
+      existing.items.push(item);
+    } else {
+      groupMap.set(key, { key, isPodcast, items: [item], cursor: 0 });
+    }
+  }
+
+  const groups = Array.from(groupMap.values());
+  if (groups.length <= 1) return sorted;
+
+  const result: T[] = [];
+  let totalRemaining = sorted.length;
+  let lastKey: string | null = avoidFirstPodcastId ?? null;
+  let rrIndex = 0;
+
+  while (totalRemaining > 0) {
+    let chosenIdx = -1;
+
+    // Anti-monopoly guard: si une émission détient plus de la moitié des clips restants,
+    // on la place dès que possible (tant qu'elle diffère du clip précédent) afin d'éviter
+    // une rafale de clips identiques en fin de liste.
+    for (let i = 0; i < groups.length; i++) {
+      const group = groups[i];
+      const rem = group.items.length - group.cursor;
+      if (rem > 0 && group.key !== lastKey && rem * 2 > totalRemaining) {
+        chosenIdx = i;
+        break;
+      }
+    }
+
+    if (chosenIdx !== -1) {
+      if (chosenIdx === rrIndex) {
+        rrIndex = (chosenIdx + 1) % groups.length;
+      }
+    } else {
+      // Round-robin classique dans l'ordre de fraîcheur des émissions
+      for (let offset = 0; offset < groups.length; offset++) {
+        const idx = (rrIndex + offset) % groups.length;
+        const group = groups[idx];
+        if (group.cursor < group.items.length && group.key !== lastKey) {
+          chosenIdx = idx;
+          rrIndex = (idx + 1) % groups.length;
+          break;
+        }
+      }
+    }
+
+    // Repli : une seule émission reste disponible dans le lot
+    if (chosenIdx === -1) {
+      for (let i = 0; i < groups.length; i++) {
+        if (groups[i].cursor < groups[i].items.length) {
+          chosenIdx = i;
+          break;
+        }
+      }
+    }
+
+    const chosen = groups[chosenIdx];
+    result.push(chosen.items[chosen.cursor]);
+    chosen.cursor += 1;
+    totalRemaining -= 1;
+    lastKey = chosen.isPodcast ? chosen.key : null;
+  }
+
+  return result;
+}
+
+/**
+ * Ordonne les clips en alternant les émissions (round-robin) :
+ * - les clips `isFeatured` restent en tête (eux aussi alternés par émission),
+ * - les autres clips sont regroupés par `podcastId` (triés du plus récent au plus ancien),
+ *   ordonnés par date du clip le plus récent, puis intercalés sans jamais répéter
+ *   la même émission deux fois de suite tant qu'au moins 2 émissions sont disponibles.
+ */
+export function interleaveClipsByPodcast<T extends ClipOrderable>(clips: T[]): T[] {
+  if (clips.length <= 1) return [...clips];
+
+  const featured: T[] = [];
+  const regular: T[] = [];
+  for (const clip of clips) {
+    if (clip.isFeatured) {
+      featured.push(clip);
+    } else {
+      regular.push(clip);
+    }
+  }
+
+  const orderedFeatured = interleavePartitionByPodcast(featured);
+  const lastFeaturedPodcastId =
+    orderedFeatured.length > 0 ? (orderedFeatured[orderedFeatured.length - 1].podcastId ?? null) : null;
+  const orderedRegular = interleavePartitionByPodcast(regular, lastFeaturedPodcastId);
+
+  return [...orderedFeatured, ...orderedRegular];
+}
+
 const YOUTUBE_ID_REGEX = /^[a-zA-Z0-9_-]{11}$/;
 const ALLOWED_YOUTUBE_HOSTS = new Set([
   "youtube.com",

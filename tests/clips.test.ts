@@ -4,6 +4,7 @@ import { prisma } from "../src/config/prisma.js";
 import {
   buildYouTubeThumbnailUrl,
   formatClipDTO,
+  interleaveClipsByPodcast,
   isYouTubeShortForClip,
   parseYouTubeVideoId,
 } from "../src/modules/clips/clip.utils.js";
@@ -303,14 +304,18 @@ test("ClipService.listPublicClips gère le curseur, le tri et l'état liked", as
     },
   ];
 
-  let capturedFindManyArgs: any = null;
+  const findManyCalls: any[] = [];
   const fakeDb: any = {
     clip: {
       findMany: async (args: any) => {
-        capturedFindManyArgs = args;
+        findManyCalls.push(args);
+        if (args.where?.id?.in) {
+          const idSet = new Set(args.where.id.in);
+          return rows.filter((r) => idSet.has(r.id));
+        }
         return rows;
       },
-      count: async () => 12,
+      count: async () => rows.length,
     },
     clipLike: {
       findMany: async () => [{ clipId: "clip_b" }],
@@ -318,17 +323,18 @@ test("ClipService.listPublicClips gère le curseur, le tri et l'état liked", as
   };
 
   const result = await ClipService.listPublicClips({ limit: "2", featured: "true" }, "user_1", fakeDb);
-  assert.equal(capturedFindManyArgs.take, 3);
-  assert.equal(capturedFindManyArgs.where.status, "PUBLISHED");
-  assert.equal(capturedFindManyArgs.where.isFeatured, true);
-  assert.deepEqual(capturedFindManyArgs.orderBy, [
+  assert.equal(findManyCalls.length, 2);
+  assert.equal(findManyCalls[0].where.status, "PUBLISHED");
+  assert.equal(findManyCalls[0].where.isFeatured, true);
+  assert.deepEqual(findManyCalls[0].orderBy, [
     { isFeatured: "desc" },
     { publishedAt: "desc" },
     { id: "desc" },
   ]);
+  assert.deepEqual(findManyCalls[1].where, { id: { in: ["clip_a", "clip_b"] } });
   assert.equal(result.items.length, 2);
   assert.equal(result.nextCursor, "clip_b");
-  assert.equal(result.total, 12);
+  assert.equal(result.total, 3);
   assert.equal(result.items[0].liked, false);
   assert.equal(result.items[1].liked, true);
 });
@@ -556,8 +562,8 @@ test("ClipService.listPublicClips supporte excludeSeen, excludeIds (max 200), to
   // 2. Utilisateur connecté avec excludeSeen=false : total = totalAvailable, unseenTotal calculé séparément
   countWheres.length = 0;
   const resAllAuth = await ClipService.listPublicClips({ excludeSeen: "false" }, "user_1", fakeDbAuth);
-  assert.equal(resAllAuth.total, 10);
-  assert.equal(resAllAuth.totalAvailable, 10);
+  assert.equal(resAllAuth.total, 1);
+  assert.equal(resAllAuth.totalAvailable, 1);
   assert.equal(resAllAuth.unseenTotal, 3);
 
   // 3. Visiteur anonyme avec excludeIds (dédupliqué, filtré, plafonné à 200)
@@ -571,10 +577,12 @@ test("ClipService.listPublicClips supporte excludeSeen, excludeIds (max 200), to
   const fakeDbAnon: any = {
     clip: {
       findMany: async ({ where }: any) => {
-        capturedAnonWhere = where;
+        if (where.id?.notIn) {
+          capturedAnonWhere = where;
+        }
         return [sampleRow];
       },
-      count: async ({ where }: any) => (where.id?.notIn ? 5 : 20),
+      count: async ({ where }: any) => (where.id?.notIn ? 1 : 20),
     },
     clipLike: { findMany: async () => [] },
   };
@@ -583,9 +591,9 @@ test("ClipService.listPublicClips supporte excludeSeen, excludeIds (max 200), to
   assert.equal(capturedAnonWhere.id.notIn.length, 200);
   assert.equal(capturedAnonWhere.id.notIn[0], "clip_0");
   assert.equal(capturedAnonWhere.id.notIn[199], "clip_199");
-  assert.equal(resAnon.total, 5);
+  assert.equal(resAnon.total, 1);
   assert.equal(resAnon.totalAvailable, 20);
-  assert.equal(resAnon.unseenTotal, 5);
+  assert.equal(resAnon.unseenTotal, 1);
 });
 
 test("ClipService.clearSeenClips supprime les ClipView de l'utilisateur et renvoie { cleared }", async () => {
@@ -1090,4 +1098,152 @@ test("clipRouter expose les routes de commentaires Clips avec les bons middlewar
   assert.ok(postComment?.handlers.includes("authenticateToken"));
   assert.ok(likeComment?.handlers.includes("authenticateToken"));
   assert.ok(deleteComment?.handlers.includes("authenticateToken"));
+});
+
+test("ClipService.listPublicClips alterne les émissions en round-robin sans répétition consécutive et pagine par curseur sans doublon ni oubli", async () => {
+  const podcasts = {
+    argenlivre: { id: "pod_argenlivre", slug: "argenlivre", name: "Argenlivre", cover: "" },
+    alain: { id: "pod_alain", slug: "alain-foka", name: "Alain Foka", cover: "" },
+    edith: { id: "pod_edith", slug: "edith-brou", name: "Edith Brou", cover: "" },
+  };
+
+  const makeClip = (
+    id: string,
+    pod: keyof typeof podcasts,
+    publishedIso: string,
+    isFeatured = false
+  ) => ({
+    id,
+    title: `Clip ${id}`,
+    description: null,
+    sourceType: "YOUTUBE_SHORT" as const,
+    youtubeVideoId: id.padEnd(11, "x").slice(0, 11),
+    videoUrl: null,
+    thumbnailUrl: null,
+    durationSeconds: 45,
+    viewsCount: 0,
+    likesCount: 0,
+    commentsCount: 0,
+    isFeatured,
+    status: "PUBLISHED" as const,
+    podcastId: podcasts[pod].id,
+    publishedAt: new Date(publishedIso),
+    podcast: podcasts[pod],
+    episode: null,
+  });
+
+  // 5 clips Argenlivre les plus récents + 3 Alain Foka + 3 Edith Brou = 11 clips
+  const dataset = [
+    makeClip("arg_1", "argenlivre", "2026-12-23T12:00:00Z"),
+    makeClip("arg_2", "argenlivre", "2026-12-23T11:50:00Z"),
+    makeClip("arg_3", "argenlivre", "2026-12-23T11:40:00Z"),
+    makeClip("arg_4", "argenlivre", "2026-12-23T11:30:00Z"),
+    makeClip("arg_5", "argenlivre", "2026-12-23T11:20:00Z"),
+    makeClip("ala_1", "alain", "2026-12-23T11:00:00Z"),
+    makeClip("ala_2", "alain", "2026-12-23T10:50:00Z"),
+    makeClip("ala_3", "alain", "2026-12-23T10:40:00Z"),
+    makeClip("edi_1", "edith", "2026-12-23T10:00:00Z"),
+    makeClip("edi_2", "edith", "2026-12-23T09:50:00Z"),
+    makeClip("edi_3", "edith", "2026-12-23T09:40:00Z"),
+  ];
+
+  const fakeDb: any = {
+    clip: {
+      findMany: async (args: any) => {
+        if (args.where?.id?.in) {
+          const wanted = new Set<string>(args.where.id.in);
+          // Retourne volontairement dans un ordre arbitraire pour vérifier le réordonnancement
+          return dataset.filter((c) => wanted.has(c.id)).reverse();
+        }
+        let filtered = [...dataset];
+        if (args.where?.isFeatured === true) {
+          filtered = filtered.filter((c) => c.isFeatured);
+        }
+        if (args.where?.podcastId) {
+          filtered = filtered.filter((c) => c.podcastId === args.where.podcastId);
+        }
+        if (args.where?.id?.notIn) {
+          const excluded = new Set<string>(args.where.id.notIn);
+          filtered = filtered.filter((c) => !excluded.has(c.id));
+        }
+        return filtered;
+      },
+      count: async ({ where }: any) => {
+        let filtered = [...dataset];
+        if (where?.isFeatured === true) filtered = filtered.filter((c) => c.isFeatured);
+        if (where?.podcastId) filtered = filtered.filter((c) => c.podcastId === where.podcastId);
+        if (where?.id?.notIn) {
+          const excluded = new Set<string>(where.id.notIn);
+          filtered = filtered.filter((c) => !excluded.has(c.id));
+        }
+        return filtered.length;
+      },
+    },
+    clipLike: { findMany: async () => [] },
+  };
+
+  // 1. Chargement complet (limit=20) : 0 répétition consécutive d'émission
+  const full = await ClipService.listPublicClips({ limit: "20" }, undefined, fakeDb);
+  assert.equal(full.total, 11);
+  assert.equal(full.items.length, 11);
+  assert.equal(full.nextCursor, null);
+
+  for (let i = 1; i < full.items.length; i++) {
+    assert.notEqual(
+      full.items[i].podcast?.id,
+      full.items[i - 1].podcast?.id,
+      `Deux clips consécutifs de la même émission détectés aux index ${i - 1} et ${i}`
+    );
+  }
+
+  // Les 3 premiers clips doivent couvrir les 3 émissions dans l'ordre de fraîcheur
+  assert.deepEqual(
+    full.items.slice(0, 3).map((c) => c.id),
+    ["arg_1", "ala_1", "edi_1"]
+  );
+
+  // 2. Pagination par curseur (limit=4) : aucun doublon, aucun oubli, ordre strictement identique
+  const collectedIds: string[] = [];
+  let cursor: string | undefined = undefined;
+  let guard = 0;
+
+  while (guard < 10) {
+    guard += 1;
+    const page = await ClipService.listPublicClips(
+      { limit: "4", ...(cursor ? { cursor } : {}) },
+      undefined,
+      fakeDb
+    );
+    for (const item of page.items) {
+      collectedIds.push(item.id);
+    }
+    if (!page.nextCursor) break;
+    cursor = page.nextCursor;
+  }
+
+  assert.equal(collectedIds.length, 11);
+  assert.equal(new Set(collectedIds).size, 11);
+  assert.deepEqual(
+    collectedIds,
+    full.items.map((c) => c.id)
+  );
+
+  // 3. Featured en tête (alternés eux aussi) sans collision avec le premier clip non-featured
+  const withFeatured = interleaveClipsByPodcast([
+    makeClip("feat_arg", "argenlivre", "2026-12-23T12:00:00Z", true),
+    makeClip("feat_ala", "alain", "2026-12-23T11:55:00Z", true),
+    makeClip("reg_ala_1", "alain", "2026-12-23T11:50:00Z", false),
+    makeClip("reg_arg_1", "argenlivre", "2026-12-23T11:45:00Z", false),
+    makeClip("reg_edi_1", "edith", "2026-12-23T11:40:00Z", false),
+  ]);
+
+  assert.deepEqual(
+    withFeatured.slice(0, 2).map((c) => c.id),
+    ["feat_arg", "feat_ala"]
+  );
+  // Après feat_ala (Alain Foka), le premier clip normal ne doit pas être Alain Foka
+  assert.notEqual(withFeatured[2].podcastId, withFeatured[1].podcastId);
+  for (let i = 1; i < withFeatured.length; i++) {
+    assert.notEqual(withFeatured[i].podcastId, withFeatured[i - 1].podcastId);
+  }
 });
