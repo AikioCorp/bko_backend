@@ -364,6 +364,7 @@ model User {
   // Clips (vidéos courtes verticales)
   createdClips Clip[]     @relation("UserCreatedClips")
   clipLikes    ClipLike[]
+  clipViews    ClipView[]
 }
 
 model Role {
@@ -2323,7 +2324,8 @@ model Clip {
   createdById String?
   createdBy   User?    @relation("UserCreatedClips", fields: [createdById], references: [id], onDelete: SetNull)
 
-  likes ClipLike[]
+  likes     ClipLike[]
+  clipViews ClipView[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -2343,6 +2345,18 @@ model ClipLike {
 
   @@unique([clipId, userId])
   @@index([userId])
+}
+
+model ClipView {
+  id       String   @id @default(cuid())
+  clipId   String
+  clip     Clip     @relation(fields: [clipId], references: [id], onDelete: Cascade)
+  userId   String
+  user     User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  viewedAt DateTime @default(now())
+
+  @@unique([clipId, userId])
+  @@index([userId, viewedAt])
 }
 
 

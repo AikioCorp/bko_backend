@@ -40,7 +40,18 @@ export class ClipController {
 
   static async recordView(req: Request, res: Response) {
     try {
-      const result = await ClipService.incrementView(req.params.id);
+      const userId = (req as AuthenticatedRequest).user?.id;
+      const result = await ClipService.incrementView(req.params.id, userId);
+      return sendSuccess(res, result);
+    } catch (err) {
+      return handleClipError(res, err);
+    }
+  }
+
+  static async clearSeen(req: AuthenticatedRequest, res: Response) {
+    try {
+      if (!req.user) return sendError(res, "Non autorisé", "UNAUTHORIZED", 401);
+      const result = await ClipService.clearSeenClips(req.user.id);
       return sendSuccess(res, result);
     } catch (err) {
       return handleClipError(res, err);

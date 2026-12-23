@@ -181,6 +181,7 @@ export class YouTubeWorkerService {
     const counts = { discovered: 0, imported: 0, updated: 0, skipped: 0, failed: 0 };
     const selectedSet = selectedVideoIds ? new Set(selectedVideoIds) : null;
     const errors:string[]=[];
+    const upsertedShortIds = new Set<string>();
 
     try {
       // 2. Fetch du flux Atom YouTube
@@ -278,6 +279,7 @@ export class YouTubeWorkerService {
                 durationSeconds: item.durationSeconds,
                 publishedAt: item.pubDate,
               });
+              upsertedShortIds.add(videoId);
             } catch (clipErr: any) {
               console.warn(`[YouTube Worker] Capture Short -> Clip ignorée (${videoId}):`, clipErr?.message || clipErr);
             }
@@ -325,6 +327,15 @@ export class YouTubeWorkerService {
           counts.failed++;
           errors.push(videoId+": "+String(itemErr.message||"Import impossible").slice(0,150));
         }
+      }
+
+      // 3.5. Synchro automatique du flux RSS officiel des Shorts YouTube (playlist UUSH...)
+      if (
+        settings.importShortsAsClips !== false &&
+        !selectedVideoIds &&
+        channelSync.channelId?.startsWith("UC")
+      ) {
+        await this.syncChannelShortsFeed(channelSync.channelId, podcastId, upsertedShortIds);
       }
 
       // 4. Clôturer la synchronisation avec succès
@@ -376,6 +387,68 @@ export class YouTubeWorkerService {
 
       throw err;
     }
+  }
+
+  /**
+   * Interroge le flux RSS officiel des Shorts YouTube (`playlist_id=UUSH...`) d'une chaîne
+   * et fait un upsert dans `Clip` sans jamais créer d'`Episode`.
+   * Gère proprement le 404 lorsque la chaîne ne publie aucun Short.
+   */
+  static async syncChannelShortsFeed(
+    channelId: string,
+    podcastId: string,
+    alreadySyncedIds?: Set<string>
+  ): Promise<number> {
+    if (!channelId || !channelId.startsWith("UC")) return 0;
+
+    const shortsPlaylistId = `UUSH${channelId.slice(2)}`;
+    const shortsFeedUrl = `https://www.youtube.com/feeds/videos.xml?playlist_id=${shortsPlaylistId}`;
+
+    let shortsItems: ParsedRssItem[] = [];
+    try {
+      const feedRes = await SsrfProtectionService.safeFetch(shortsFeedUrl);
+      if (feedRes.status === 404) {
+        return 0;
+      }
+      if (feedRes.status !== 200 || !feedRes.text) {
+        console.warn(`[YouTube Worker] Flux Shorts UUSH indisponible (${shortsPlaylistId}): HTTP ${feedRes.status}`);
+        return 0;
+      }
+      const parsed = RssParserService.parseXml(feedRes.text);
+      shortsItems = parsed.items || [];
+    } catch (err: any) {
+      const status = err?.status || err?.statusCode;
+      const msg = String(err?.message || err || "");
+      if (status === 404 || /\b404\b/.test(msg) || msg.includes("HTTP_404")) {
+        return 0;
+      }
+      console.warn(`[YouTube Worker] Lecture du flux Shorts UUSH (${shortsPlaylistId}):`, msg);
+      return 0;
+    }
+
+    let syncedCount = 0;
+    for (const shortItem of shortsItems) {
+      const videoId = shortItem.youtubeVideoId;
+      if (!videoId || alreadySyncedIds?.has(videoId)) continue;
+
+      try {
+        await ClipService.upsertYouTubeShortClip({
+          youtubeVideoId: videoId,
+          podcastId,
+          title: shortItem.title,
+          description: shortItem.description,
+          thumbnailUrl: shortItem.thumbnailUrl,
+          durationSeconds: shortItem.durationSeconds,
+          publishedAt: shortItem.pubDate,
+        });
+        alreadySyncedIds?.add(videoId);
+        syncedCount++;
+      } catch (clipErr: any) {
+        console.warn(`[YouTube Worker] Upsert Short UUSH -> Clip ignoré (${videoId}):`, clipErr?.message || clipErr);
+      }
+    }
+
+    return syncedCount;
   }
 
   /**

@@ -8,6 +8,7 @@ import {
   parseYouTubeVideoId,
 } from "../src/modules/clips/clip.utils.js";
 import { ClipService, ClipServiceError } from "../src/modules/clips/clip.service.js";
+import { clipRouter } from "../src/modules/clips/clip.routes.js";
 import { YouTubeWorkerService } from "../src/modules/youtube/youtube-worker.service.js";
 import { YouTubeCatalogService } from "../src/modules/youtube/youtube-catalog.service.js";
 import { YouTubeChannelService } from "../src/modules/youtube/youtube-channel.service.js";
@@ -120,7 +121,12 @@ test("YouTubeWorkerService capture les Shorts dans Clip sans jamais créer d'Epi
   prisma.youtubeSyncRun.create = (async () => ({ id: "run-1" })) as any;
   prisma.youtubeSyncRun.update = (async ({ data }: any) => data) as any;
   prisma.youtubeChannelSync.update = (async () => ({})) as any;
-  SsrfProtectionService.safeFetch = (async () => ({ status: 200, text: "xml" })) as any;
+  SsrfProtectionService.safeFetch = (async (url: string) => {
+    if (url.includes("playlist_id=UUSH")) {
+      throw new Error("RSS_FETCH_FAILED_HTTP_404");
+    }
+    return { status: 200, text: "xml" };
+  }) as any;
   RssParserService.parseXml = (() => ({ items })) as any;
   YouTubeCatalogService.page = async () => ({ items, nextPageToken: null, totalResults: items.length });
   (YouTubeWorkerService as any).processVideoItem = async (_sync: any, _pod: any, item: any) => {
@@ -455,4 +461,315 @@ test("ClipService valide les entrées, les droits créateur et les URLs d'upload
     () => ClipService.createUploadUrl("admin_1", { kind: "video", mimeType: "application/pdf" }),
     (err: any) => err instanceof ClipServiceError && err.code === "INVALID_MEDIA_TYPE"
   );
+});
+
+test("ClipService.incrementView incrémente viewsCount et fait un upsert ClipView uniquement si connecté", async () => {
+  let viewsCount = 7;
+  const upsertCalls: any[] = [];
+
+  const fakeDb: any = {
+    clip: {
+      findFirst: async ({ where }: any) => (where.id === "clip_1" ? { id: "clip_1" } : null),
+      update: async () => {
+        viewsCount += 1;
+        return { viewsCount };
+      },
+    },
+    clipView: {
+      upsert: async (args: any) => {
+        upsertCalls.push(args);
+        return { id: "view_1", ...args.create };
+      },
+    },
+  };
+
+  // Visiteur anonyme
+  const anonRes = await ClipService.incrementView("clip_1", undefined, fakeDb);
+  assert.deepEqual(anonRes, { viewsCount: 8, seen: false });
+  assert.equal(upsertCalls.length, 0);
+
+  // Utilisateur connecté
+  const authRes = await ClipService.incrementView("clip_1", "user_42", fakeDb);
+  assert.deepEqual(authRes, { viewsCount: 9, seen: true });
+  assert.equal(upsertCalls.length, 1);
+  assert.deepEqual(upsertCalls[0].where, { clipId_userId: { clipId: "clip_1", userId: "user_42" } });
+  assert.equal(upsertCalls[0].create.clipId, "clip_1");
+  assert.equal(upsertCalls[0].create.userId, "user_42");
+  assert.ok(upsertCalls[0].create.viewedAt instanceof Date);
+  assert.ok(upsertCalls[0].update.viewedAt instanceof Date);
+
+  // Clip introuvable -> 404
+  await assert.rejects(
+    () => ClipService.incrementView("missing_clip", "user_42", fakeDb),
+    (err: any) => err instanceof ClipServiceError && err.statusCode === 404
+  );
+});
+
+test("ClipService.listPublicClips supporte excludeSeen, excludeIds (max 200), totalAvailable et unseenTotal", async () => {
+  const sampleRow = {
+    id: "clip_unseen",
+    title: "Clip non vu",
+    description: null,
+    sourceType: "YOUTUBE_SHORT",
+    youtubeVideoId: "bbbbbbbbbbb",
+    videoUrl: null,
+    thumbnailUrl: null,
+    durationSeconds: 25,
+    viewsCount: 4,
+    likesCount: 1,
+    isFeatured: false,
+    publishedAt: new Date("2026-12-22T12:00:00Z"),
+    podcast: null,
+    episode: null,
+  };
+
+  // 1. Utilisateur connecté avec excludeSeen=true
+  let lastFindManyWhere: any = null;
+  const countWheres: any[] = [];
+  const fakeDbAuth: any = {
+    clip: {
+      findMany: async ({ where }: any) => {
+        lastFindManyWhere = where;
+        return [sampleRow];
+      },
+      count: async ({ where }: any) => {
+        countWheres.push(where);
+        return where.clipViews ? 3 : 10;
+      },
+    },
+    clipLike: { findMany: async () => [] },
+  };
+
+  const resExcludeSeen = await ClipService.listPublicClips(
+    { excludeSeen: "true", podcastId: "pod_1" },
+    "user_1",
+    fakeDbAuth
+  );
+  assert.deepEqual(lastFindManyWhere.clipViews, { none: { userId: "user_1" } });
+  assert.equal(lastFindManyWhere.podcastId, "pod_1");
+  assert.equal(resExcludeSeen.total, 3);
+  assert.equal(resExcludeSeen.totalAvailable, 10);
+  assert.equal(resExcludeSeen.unseenTotal, 3);
+
+  // 2. Utilisateur connecté avec excludeSeen=false : total = totalAvailable, unseenTotal calculé séparément
+  countWheres.length = 0;
+  const resAllAuth = await ClipService.listPublicClips({ excludeSeen: "false" }, "user_1", fakeDbAuth);
+  assert.equal(resAllAuth.total, 10);
+  assert.equal(resAllAuth.totalAvailable, 10);
+  assert.equal(resAllAuth.unseenTotal, 3);
+
+  // 3. Visiteur anonyme avec excludeIds (dédupliqué, filtré, plafonné à 200)
+  const rawIds = [
+    ...Array.from({ length: 215 }, (_, i) => `clip_${i}`),
+    "clip_0", // doublon
+    "bad id with spaces!", // invalide
+  ].join(",");
+
+  let capturedAnonWhere: any = null;
+  const fakeDbAnon: any = {
+    clip: {
+      findMany: async ({ where }: any) => {
+        capturedAnonWhere = where;
+        return [sampleRow];
+      },
+      count: async ({ where }: any) => (where.id?.notIn ? 5 : 20),
+    },
+    clipLike: { findMany: async () => [] },
+  };
+
+  const resAnon = await ClipService.listPublicClips({ excludeIds: rawIds }, undefined, fakeDbAnon);
+  assert.equal(capturedAnonWhere.id.notIn.length, 200);
+  assert.equal(capturedAnonWhere.id.notIn[0], "clip_0");
+  assert.equal(capturedAnonWhere.id.notIn[199], "clip_199");
+  assert.equal(resAnon.total, 5);
+  assert.equal(resAnon.totalAvailable, 20);
+  assert.equal(resAnon.unseenTotal, 5);
+});
+
+test("ClipService.clearSeenClips supprime les ClipView de l'utilisateur et renvoie { cleared }", async () => {
+  let capturedWhere: any = null;
+  const fakeDb: any = {
+    clipView: {
+      deleteMany: async ({ where }: any) => {
+        capturedWhere = where;
+        return { count: 7 };
+      },
+    },
+  };
+
+  const res = await ClipService.clearSeenClips("user_99", fakeDb);
+  assert.deepEqual(capturedWhere, { userId: "user_99" });
+  assert.deepEqual(res, { cleared: 7 });
+});
+
+test("clipRouter place DELETE /clips/seen avant /clips/:id et monte optionalAuthenticateToken sur POST /clips/:id/view", () => {
+  const routes = clipRouter.stack
+    .filter((layer: any) => layer.route)
+    .map((layer: any) => ({
+      path: layer.route.path,
+      methods: Object.keys(layer.route.methods),
+      handlers: layer.route.stack.map((s: any) => s.name),
+    }));
+
+  const deleteSeenIdx = routes.findIndex((r) => r.path === "/clips/seen" && r.methods.includes("delete"));
+  const getByIdIdx = routes.findIndex((r) => r.path === "/clips/:id" && r.methods.includes("get"));
+  assert.ok(deleteSeenIdx >= 0, "Route DELETE /clips/seen introuvable");
+  assert.ok(getByIdIdx >= 0, "Route GET /clips/:id introuvable");
+  assert.ok(deleteSeenIdx < getByIdIdx, "DELETE /clips/seen doit être déclarée avant /clips/:id");
+
+  const viewRoute = routes.find((r) => r.path === "/clips/:id/view" && r.methods.includes("post"));
+  assert.ok(viewRoute, "Route POST /clips/:id/view introuvable");
+  assert.ok(
+    viewRoute.handlers.includes("optionalAuthenticateToken"),
+    "optionalAuthenticateToken doit être monté sur POST /clips/:id/view"
+  );
+});
+
+test("YouTubeWorkerService synchronise la playlist UUSH des Shorts en Clip sans créer d'Episode et gère le 404", async () => {
+  const key = process.env.YOUTUBE_API_KEY;
+  delete process.env.YOUTUBE_API_KEY;
+
+  const saved = {
+    channel: prisma.youtubeChannelSync.findUnique,
+    podcast: prisma.podcast.findUnique,
+    runCreate: prisma.youtubeSyncRun.create,
+    runUpdate: prisma.youtubeSyncRun.update,
+    channelUpdate: prisma.youtubeChannelSync.update,
+    safeFetch: SsrfProtectionService.safeFetch,
+    parse: RssParserService.parseXml,
+    processVideoItem: (YouTubeWorkerService as any).processVideoItem,
+    clipUpsert: prisma.clip.upsert,
+  };
+
+  const suffix = "d".repeat(22);
+  const channelId = `UC${suffix}`;
+  const expectedUushUrl = `https://www.youtube.com/feeds/videos.xml?playlist_id=UUSH${suffix}`;
+  const longId = "longvideo11";
+  const uushShortId = "uushshort11";
+
+  const fetchedUrls: string[] = [];
+  const createdEpisodes: string[] = [];
+  const upsertedClips: any[] = [];
+  let uushMode: "ok" | "404_throw" | "404_status" = "ok";
+
+  prisma.youtubeChannelSync.findUnique = (async () => ({
+    id: "sync-uush",
+    podcastId: "pod-uush",
+    channelId,
+    feedUrl: `https://www.youtube.com/feeds/videos.xml?channel_id=${channelId}`,
+    syncEnabled: true,
+    createdAt: new Date("2026-12-01T00:00:00Z"),
+    importSettings: {
+      excludeShorts: true,
+      importShortsAsClips: true,
+      futureSince: "2026-12-01T00:00:00Z",
+    },
+  })) as any;
+  prisma.podcast.findUnique = (async () => ({ id: "pod-uush", name: "Podcast UUSH" })) as any;
+  prisma.youtubeSyncRun.create = (async () => ({ id: "run-uush" })) as any;
+  prisma.youtubeSyncRun.update = (async ({ data }: any) => data) as any;
+  prisma.youtubeChannelSync.update = (async () => ({})) as any;
+  (YouTubeWorkerService as any).processVideoItem = async (_sync: any, _pod: any, item: any) => {
+    createdEpisodes.push(item.youtubeVideoId);
+    return "imported";
+  };
+  prisma.clip.upsert = (async (args: any) => {
+    upsertedClips.push(args);
+    return { id: "clip-uush", ...args.create };
+  }) as any;
+
+  SsrfProtectionService.safeFetch = (async (url: string) => {
+    fetchedUrls.push(url);
+    if (url === expectedUushUrl) {
+      if (uushMode === "404_throw") throw new Error("RSS_FETCH_FAILED_HTTP_404");
+      if (uushMode === "404_status") return { status: 404, text: "" };
+      return { status: 200, text: "uush-xml" };
+    }
+    return { status: 200, text: "channel-xml" };
+  }) as any;
+
+  RssParserService.parseXml = ((xml: string) => {
+    if (xml === "uush-xml") {
+      return {
+        items: [
+          {
+            guid: uushShortId,
+            title: "Short UUSH officiel",
+            description: "Extrait vertical",
+            pubDate: new Date("2026-12-22T15:00:00Z"),
+            enclosureUrl: `https://www.youtube.com/shorts/${uushShortId}`,
+            enclosureType: "video/youtube",
+            enclosureLength: null,
+            durationSeconds: 35,
+            durationKnown: true,
+            mediaType: "VIDEO",
+            provider: "YOUTUBE",
+            youtubeVideoId: uushShortId,
+            fingerprint: uushShortId,
+          },
+        ],
+      };
+    }
+    return {
+      items: [
+        {
+          guid: longId,
+          title: "Épisode principal",
+          description: "Long format",
+          pubDate: new Date("2026-12-22T14:00:00Z"),
+          enclosureUrl: `https://www.youtube.com/watch?v=${longId}`,
+          enclosureType: "video/youtube",
+          enclosureLength: null,
+          durationSeconds: 1800,
+          durationKnown: true,
+          mediaType: "VIDEO",
+          provider: "YOUTUBE",
+          youtubeVideoId: longId,
+          fingerprint: longId,
+        },
+      ],
+    };
+  }) as any;
+
+  try {
+    // 1. Playlist UUSH disponible (200) : Short upserted en Clip, jamais en Episode
+    await YouTubeWorkerService.handleSync("sync-uush", "pod-uush");
+    assert.ok(fetchedUrls.includes(expectedUushUrl));
+    assert.deepEqual(createdEpisodes, [longId]);
+    assert.equal(upsertedClips.length, 1);
+    assert.equal(upsertedClips[0].where.youtubeVideoId, uushShortId);
+    assert.equal(upsertedClips[0].create.sourceType, "YOUTUBE_SHORT");
+    assert.equal(upsertedClips[0].create.podcastId, "pod-uush");
+
+    // 2. Playlist UUSH en 404 (exception safeFetch) : ignorée proprement sans erreur
+    uushMode = "404_throw";
+    upsertedClips.length = 0;
+    createdEpisodes.length = 0;
+    await YouTubeWorkerService.handleSync("sync-uush", "pod-uush");
+    assert.deepEqual(createdEpisodes, [longId]);
+    assert.equal(upsertedClips.length, 0);
+
+    // 3. Playlist UUSH en 404 (status 404) : ignorée proprement sans erreur
+    uushMode = "404_status";
+    const synced = await YouTubeWorkerService.syncChannelShortsFeed(channelId, "pod-uush");
+    assert.equal(synced, 0);
+
+    // 4. channelId ne commençant pas par UC : ne fait aucun appel réseau
+    fetchedUrls.length = 0;
+    const nonUcSynced = await YouTubeWorkerService.syncChannelShortsFeed("PL1234567890", "pod-uush");
+    assert.equal(nonUcSynced, 0);
+    assert.equal(fetchedUrls.length, 0);
+  } finally {
+    if (key === undefined) delete process.env.YOUTUBE_API_KEY;
+    else process.env.YOUTUBE_API_KEY = key;
+    prisma.youtubeChannelSync.findUnique = saved.channel;
+    prisma.podcast.findUnique = saved.podcast;
+    prisma.youtubeSyncRun.create = saved.runCreate;
+    prisma.youtubeSyncRun.update = saved.runUpdate;
+    prisma.youtubeChannelSync.update = saved.channelUpdate;
+    SsrfProtectionService.safeFetch = saved.safeFetch;
+    RssParserService.parseXml = saved.parse;
+    (YouTubeWorkerService as any).processVideoItem = saved.processVideoItem;
+    prisma.clip.upsert = saved.clipUpsert;
+  }
 });

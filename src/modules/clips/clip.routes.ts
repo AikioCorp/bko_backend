@@ -22,8 +22,9 @@ export const clipRouter = Router();
 
 // --- CLIPS PUBLICS (/api/v1/clips) ---
 clipRouter.get("/clips", optionalAuthenticateToken, ClipController.listPublic);
+clipRouter.delete("/clips/seen", authenticateToken, ClipController.clearSeen);
 clipRouter.get("/clips/:id", optionalAuthenticateToken, ClipController.getPublicById);
-clipRouter.post("/clips/:id/view", clipViewLimiter, ClipController.recordView);
+clipRouter.post("/clips/:id/view", clipViewLimiter, optionalAuthenticateToken, ClipController.recordView);
 clipRouter.post("/clips/:id/like", authenticateToken, ClipController.toggleLike);
 
 // --- CLIPS ADMIN (/api/v1/admin/clips) ---

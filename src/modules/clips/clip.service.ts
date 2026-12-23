@@ -75,6 +75,26 @@ const clipInclude = {
   },
 } as const;
 
+const MAX_EXCLUDE_IDS = 200;
+const VALID_CLIP_ID_REGEX = /^[a-zA-Z0-9_-]{1,100}$/;
+
+function parseExcludeIds(raw: unknown): string[] {
+  if (!raw) return [];
+  const rawStr = Array.isArray(raw) ? raw.join(",") : typeof raw === "string" ? raw : "";
+  if (!rawStr.trim()) return [];
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const part of rawStr.split(",")) {
+    const trimmed = part.trim();
+    if (!trimmed || !VALID_CLIP_ID_REGEX.test(trimmed)) continue;
+    if (seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    result.push(trimmed);
+    if (result.length >= MAX_EXCLUDE_IDS) break;
+  }
+  return result;
+}
+
 export const publicListClipsQuerySchema = z.object({
   limit: z.coerce.number().int().min(1).max(50).default(20),
   cursor: z.string().trim().min(1).optional(),
@@ -87,6 +107,14 @@ export const publicListClipsQuerySchema = z.object({
       if (v === false || v === "false" || v === "0") return false;
       return undefined;
     }),
+  excludeSeen: z
+    .union([z.boolean(), z.string()])
+    .optional()
+    .transform((v) => v === true || v === "true" || v === "1"),
+  excludeIds: z
+    .union([z.string(), z.array(z.string())])
+    .optional()
+    .transform((v) => parseExcludeIds(v)),
 });
 
 export const manageListClipsQuerySchema = z.object({
@@ -172,16 +200,39 @@ export class ClipService {
     rawQuery: unknown,
     userId?: string,
     db: PrismaClient = prisma
-  ): Promise<{ items: ClipDTO[]; nextCursor: string | null; total: number }> {
+  ): Promise<{
+    items: ClipDTO[];
+    nextCursor: string | null;
+    total: number;
+    totalAvailable: number;
+    unseenTotal: number;
+  }> {
     const query = publicListClipsQuerySchema.parse(rawQuery || {});
+    const excludeIds = query.excludeIds;
+    const shouldExcludeSeen = Boolean(query.excludeSeen && userId);
 
-    const where: Prisma.ClipWhereInput = {
+    const baseWhere: Prisma.ClipWhereInput = {
       status: "PUBLISHED",
       ...(query.podcastId ? { podcastId: query.podcastId } : {}),
       ...(query.featured === true ? { isFeatured: true } : {}),
     };
 
-    const [rows, total] = await Promise.all([
+    const where: Prisma.ClipWhereInput = {
+      ...baseWhere,
+      ...(shouldExcludeSeen && userId ? { clipViews: { none: { userId } } } : {}),
+      ...(excludeIds.length > 0 ? { id: { notIn: excludeIds } } : {}),
+    };
+
+    const unseenWhere: Prisma.ClipWhereInput = {
+      ...baseWhere,
+      ...(userId ? { clipViews: { none: { userId } } } : {}),
+      ...(excludeIds.length > 0 ? { id: { notIn: excludeIds } } : {}),
+    };
+
+    const hasQueryExclusion = shouldExcludeSeen || excludeIds.length > 0;
+    const needsSeparateUnseenCount = Boolean(userId && !shouldExcludeSeen);
+
+    const [rows, total, totalAvailable, extraUnseenTotal] = await Promise.all([
       db.clip.findMany({
         where,
         include: clipInclude,
@@ -190,7 +241,17 @@ export class ClipService {
         ...(query.cursor ? { cursor: { id: query.cursor }, skip: 1 } : {}),
       }),
       db.clip.count({ where }),
+      hasQueryExclusion ? db.clip.count({ where: baseWhere }) : Promise.resolve(null),
+      needsSeparateUnseenCount ? db.clip.count({ where: unseenWhere }) : Promise.resolve(null),
     ]);
+
+    const resolvedTotalAvailable = totalAvailable ?? total;
+    const resolvedUnseenTotal =
+      extraUnseenTotal !== null
+        ? extraUnseenTotal
+        : shouldExcludeSeen || excludeIds.length > 0
+          ? total
+          : resolvedTotalAvailable;
 
     const hasMore = rows.length > query.limit;
     const pageRows = hasMore ? rows.slice(0, query.limit) : rows;
@@ -212,6 +273,8 @@ export class ClipService {
       items: pageRows.map((clip) => formatClipDTO(clip, likedIds.has(clip.id))),
       nextCursor,
       total,
+      totalAvailable: resolvedTotalAvailable,
+      unseenTotal: resolvedUnseenTotal,
     };
   }
 
@@ -244,12 +307,14 @@ export class ClipService {
   }
 
   /**
-   * Incrémente le compteur de vues d'un clip publié.
+   * Incrémente le compteur de vues d'un clip publié et enregistre le suivi `ClipView`
+   * si l'utilisateur est connecté.
    */
   static async incrementView(
     id: string,
+    userId?: string,
     db: PrismaClient = prisma
-  ): Promise<{ viewsCount: number }> {
+  ): Promise<{ viewsCount: number; seen: boolean }> {
     const existing = await db.clip.findFirst({
       where: { id, status: "PUBLISHED" },
       select: { id: true },
@@ -263,7 +328,30 @@ export class ClipService {
       data: { viewsCount: { increment: 1 } },
       select: { viewsCount: true },
     });
-    return { viewsCount: updated.viewsCount };
+
+    if (userId) {
+      const now = new Date();
+      await db.clipView.upsert({
+        where: { clipId_userId: { clipId: id, userId } },
+        create: { clipId: id, userId, viewedAt: now },
+        update: { viewedAt: now },
+      });
+    }
+
+    return { viewsCount: updated.viewsCount, seen: Boolean(userId) };
+  }
+
+  /**
+   * Supprime l'historique des clips déjà vus pour un utilisateur connecté.
+   */
+  static async clearSeenClips(
+    userId: string,
+    db: PrismaClient = prisma
+  ): Promise<{ cleared: number }> {
+    const result = await db.clipView.deleteMany({
+      where: { userId },
+    });
+    return { cleared: result.count };
   }
 
   /**
