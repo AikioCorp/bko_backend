@@ -360,6 +360,10 @@ model User {
   // Téléchargement à distance (Web -> Téléphone) & Smart Téléchargement
   remoteDownloadRequests RemoteDownloadRequest[]
   downloadSettings       UserDownloadSettings?
+
+  // Clips (vidéos courtes verticales)
+  createdClips Clip[]     @relation("UserCreatedClips")
+  clipLikes    ClipLike[]
 }
 
 model Role {
@@ -654,6 +658,7 @@ model Podcast {
   subscriptionPlans SubscriptionPlan[]
   creatorTips       CreatorTip[]
   sponsorInquiries  AdvertiserInquiry[]
+  clips             Clip[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -817,6 +822,7 @@ model Episode {
   paymentTransactions    PaymentTransaction[]
   creatorTips            CreatorTip[]
   remoteDownloadRequests RemoteDownloadRequest[]
+  clips                  Clip[]
 
   @@unique([podcastId, slug])
   @@index([publishedAt])
@@ -2278,6 +2284,65 @@ model UserDownloadSettings {
   maxEpisodesPerShow    Int      @default(2)
   createdAt             DateTime @default(now())
   updatedAt             DateTime @updatedAt
+}
+
+// ======================================================
+// CLIPS (VIDÉOS COURTES VERTICALES PERMANENTES)
+// ======================================================
+
+enum ClipSourceType {
+  YOUTUBE_SHORT
+  UPLOADED_VIDEO
+}
+
+enum ClipStatus {
+  PUBLISHED
+  DRAFT
+  ARCHIVED
+}
+
+model Clip {
+  id              String         @id @default(cuid())
+  title           String
+  description     String?        @db.Text
+  sourceType      ClipSourceType
+  youtubeVideoId  String?        @unique
+  videoUrl        String?
+  thumbnailUrl    String?
+  durationSeconds Int            @default(0)
+  viewsCount      Int            @default(0)
+  likesCount      Int            @default(0)
+  isFeatured      Boolean        @default(false)
+  status          ClipStatus     @default(PUBLISHED)
+  publishedAt     DateTime       @default(now())
+
+  podcastId   String?
+  podcast     Podcast? @relation(fields: [podcastId], references: [id], onDelete: SetNull)
+  episodeId   String?
+  episode     Episode? @relation(fields: [episodeId], references: [id], onDelete: SetNull)
+  createdById String?
+  createdBy   User?    @relation("UserCreatedClips", fields: [createdById], references: [id], onDelete: SetNull)
+
+  likes ClipLike[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([status, publishedAt])
+  @@index([podcastId, status])
+  @@index([isFeatured, status])
+}
+
+model ClipLike {
+  id        String   @id @default(cuid())
+  clipId    String
+  clip      Clip     @relation(fields: [clipId], references: [id], onDelete: Cascade)
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  createdAt DateTime @default(now())
+
+  @@unique([clipId, userId])
+  @@index([userId])
 }
 
 

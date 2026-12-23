@@ -1,0 +1,46 @@
+import { Router } from "express";
+import rateLimit from "express-rate-limit";
+import { authenticateToken, optionalAuthenticateToken } from "../../middlewares/auth.middleware.js";
+import { requirePermission } from "../../middlewares/permission.middleware.js";
+import { requireStudioAccess } from "../../middlewares/studio.middleware.js";
+import { ClipController } from "./clip.controller.js";
+
+const clipViewLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: process.env.NODE_ENV === "production" ? 60 : 600,
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: (req) => `clip-view:${req.ip}:${req.params.id}`,
+  validate: { keyGeneratorIpFallback: false },
+  message: {
+    success: false,
+    error: { code: "TOO_MANY_REQUESTS", message: "Trop d'évènements de vue sur ce clip." },
+  },
+});
+
+export const clipRouter = Router();
+
+// --- CLIPS PUBLICS (/api/v1/clips) ---
+clipRouter.get("/clips", optionalAuthenticateToken, ClipController.listPublic);
+clipRouter.get("/clips/:id", optionalAuthenticateToken, ClipController.getPublicById);
+clipRouter.post("/clips/:id/view", clipViewLimiter, ClipController.recordView);
+clipRouter.post("/clips/:id/like", authenticateToken, ClipController.toggleLike);
+
+// --- CLIPS ADMIN (/api/v1/admin/clips) ---
+clipRouter.get("/admin/clips", authenticateToken, requirePermission("catalog.view"), ClipController.adminList);
+clipRouter.post("/admin/clips", authenticateToken, requirePermission("catalog.create"), ClipController.adminCreate);
+clipRouter.post(
+  "/admin/clips/upload-url",
+  authenticateToken,
+  requirePermission("catalog.create"),
+  ClipController.adminCreateUploadUrl
+);
+clipRouter.patch("/admin/clips/:id", authenticateToken, requirePermission("catalog.edit"), ClipController.adminUpdate);
+clipRouter.delete("/admin/clips/:id", authenticateToken, requirePermission("catalog.delete"), ClipController.adminDelete);
+
+// --- CLIPS CRÉATEUR (/api/v1/creator/clips) ---
+clipRouter.get("/creator/clips", authenticateToken, requireStudioAccess, ClipController.creatorList);
+clipRouter.post("/creator/clips", authenticateToken, requireStudioAccess, ClipController.creatorCreate);
+clipRouter.post("/creator/clips/upload-url", authenticateToken, requireStudioAccess, ClipController.creatorCreateUploadUrl);
+clipRouter.patch("/creator/clips/:id", authenticateToken, requireStudioAccess, ClipController.creatorUpdate);
+clipRouter.delete("/creator/clips/:id", authenticateToken, requireStudioAccess, ClipController.creatorDelete);

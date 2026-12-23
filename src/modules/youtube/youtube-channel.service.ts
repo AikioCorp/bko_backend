@@ -19,6 +19,7 @@ export interface YouTubeImportSettings {
   filterKeywords?: string[];
   excludeKeywords?: string[];
   excludeShorts?: boolean;
+  importShortsAsClips?: boolean;
   minDurationSeconds?: number;
   importScope: "ALL" | "LAST_10" | "SELECT";
   keepManualEdits: boolean;
@@ -254,9 +255,9 @@ export class YouTubeChannelService {
   }
 
   static normalizeSettings(input:any={},previous:any={}):YouTubeImportSettings {
-    const schema=z.object({autoPublish:z.boolean().optional(),autoSyncFuture:z.boolean().optional(),autoMergeAudioEpisodes:z.boolean().optional(),excludeShorts:z.boolean().optional(),keepManualEdits:z.boolean().optional(),filterKeywords:z.array(z.string().trim().min(1).max(100)).max(30).optional(),includeKeywords:z.array(z.string().trim().min(1).max(100)).max(30).optional(),excludeKeywords:z.array(z.string().trim().min(1).max(100)).max(30).optional(),initialImportMode:z.enum(["SELECT","FUTURE_ONLY","ALL"]).optional(),importScope:z.enum(["ALL","LAST_10","SELECT"]).optional(),futureSince:z.string().datetime().optional()});
+    const schema=z.object({autoPublish:z.boolean().optional(),autoSyncFuture:z.boolean().optional(),autoMergeAudioEpisodes:z.boolean().optional(),excludeShorts:z.boolean().optional(),importShortsAsClips:z.boolean().optional(),keepManualEdits:z.boolean().optional(),filterKeywords:z.array(z.string().trim().min(1).max(100)).max(30).optional(),includeKeywords:z.array(z.string().trim().min(1).max(100)).max(30).optional(),excludeKeywords:z.array(z.string().trim().min(1).max(100)).max(30).optional(),initialImportMode:z.enum(["SELECT","FUTURE_ONLY","ALL"]).optional(),importScope:z.enum(["ALL","LAST_10","SELECT"]).optional(),futureSince:z.string().datetime().optional()});
     const parsed=schema.parse(input);
-    return {autoPublish:false,autoSyncFuture:true,autoMergeAudioEpisodes:true,excludeShorts:true,keepManualEdits:true,importScope:"SELECT",excludeKeywords:[],...previous,...parsed,filterKeywords:parsed.filterKeywords??parsed.includeKeywords??previous.filterKeywords??previous.includeKeywords??[]};
+    return {autoPublish:false,autoSyncFuture:true,autoMergeAudioEpisodes:true,excludeShorts:true,importShortsAsClips:true,keepManualEdits:true,importScope:"SELECT",excludeKeywords:[],...previous,...parsed,filterKeywords:parsed.filterKeywords??parsed.includeKeywords??previous.filterKeywords??previous.includeKeywords??[]};
   }
 
   /**

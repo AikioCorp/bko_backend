@@ -12,6 +12,7 @@ import { InteractionController } from "../../modules/interactions/interaction.co
 import { PlaylistController } from "../../modules/playlists/playlist.controller.js";
 import { DownloadController } from "../../modules/downloads/download.controller.js";
 import { downloadRouter } from "../../modules/downloads/download.routes.js";
+import { clipRouter } from "../../modules/clips/clip.routes.js";
 import { PodcastController } from "../../modules/podcasts/podcast.controller.js";
 import { EpisodeController } from "../../modules/episodes/episode.controller.js";
 import { SearchController } from "../../modules/search/search.controller.js";
@@ -612,6 +613,9 @@ router.delete("/admin/studio-offers/:id", authenticateToken, requirePermission("
 
 // --- STUDIO BOOKINGS (RÉSERVATIONS, DISPONIBILITÉS & SUIVI) ---
 router.use(studioRouter);
+
+// --- CLIPS (VIDÉOS COURTES VERTICALES : PUBLIC, ADMIN & CRÉATEUR) ---
+router.use(clipRouter);
 
 // --- MONÉTISATION & SOUTIEN CRÉATEURS (Tips, Codes Promo, Pass Cadeaux, Sponsoring Marketplace) ---
 router.post("/podcasts/:id/tip", optionalAuthenticateToken, MonetizationController.createTip);

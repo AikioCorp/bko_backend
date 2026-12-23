@@ -136,6 +136,7 @@ export class AdminYouTubeController {
             autoMergeAudioEpisodes: req.body.autoMergeAudioEpisodes !== false,
             initialImportMode: req.body.initialImportMode || "SELECT",
             excludeShorts: req.body.excludeShorts !== false,
+            importShortsAsClips: req.body.importShortsAsClips !== false,
             keepManualEdits: true,
             importScope: selectedVideoIds && selectedVideoIds.length > 0 ? "SELECT" : "ALL",
           },
@@ -172,6 +173,9 @@ export class AdminYouTubeController {
           : {}),
         ...(body.initialImportMode !== undefined ? { initialImportMode: body.initialImportMode } : {}),
         ...(body.excludeShorts !== undefined ? { excludeShorts: body.excludeShorts !== false } : {}),
+        ...(body.importShortsAsClips !== undefined
+          ? { importShortsAsClips: body.importShortsAsClips !== false }
+          : {}),
       };
 
       const data = await YouTubeChannelService.connectChannel(

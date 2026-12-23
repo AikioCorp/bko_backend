@@ -8,6 +8,8 @@ import { slugify } from "../creator/creator-profile.service.js";
 import { NotificationService } from "../../services/notification.service.js";
 import { YouTubeChannelService, YouTubeImportSettings } from "./youtube-channel.service.js";
 import { YouTubeEpisodeMatcherService } from "./youtube-episode-matcher.service.js";
+import { ClipService } from "../clips/clip.service.js";
+import { isYouTubeShortForClip } from "../clips/clip.utils.js";
 
 export const YOUTUBE_SYNC_INTERVAL_MS = 6 * 60 * 60 * 1000; // 6 heures par défaut
 export const YOUTUBE_ERROR_BACKOFF_MS = 2 * 60 * 60 * 1000;
@@ -150,6 +152,7 @@ export class YouTubeWorkerService {
       autoPublish: false,
       autoMergeAudioEpisodes: true,
       excludeShorts: true,
+      importShortsAsClips: true,
       importScope: "ALL",
       keepManualEdits: true,
       filterKeywords: [],
@@ -256,13 +259,29 @@ export class YouTubeWorkerService {
         if((item as any).embeddable===false){counts.failed++;errors.push(videoId+": intégration YouTube indisponible");continue;}
 
         // Filtrage des Shorts si excludeShorts est actif (par défaut true)
+        // Les Shorts ne polluent jamais la table Episode ; si importShortsAsClips est actif (défaut true),
+        // ils sont capturés en upsert idempotent dans la table Clip.
+        const isShortForClip = isYouTubeShortForClip(item);
         const isShort =
-          (item.durationSeconds > 0 && item.durationSeconds <= 180) ||
-          item.enclosureUrl.includes("/shorts/") ||
-          /#shorts?\b/i.test(item.title) ||
-          /#shorts?\b/i.test(item.description || "");
+          isShortForClip ||
+          (item.durationSeconds > 0 && item.durationSeconds <= 180);
 
         if (settings.excludeShorts !== false && isShort) {
+          if (settings.importShortsAsClips !== false && isShortForClip) {
+            try {
+              await ClipService.upsertYouTubeShortClip({
+                youtubeVideoId: videoId,
+                podcastId,
+                title: item.title,
+                description: item.description,
+                thumbnailUrl: item.thumbnailUrl,
+                durationSeconds: item.durationSeconds,
+                publishedAt: item.pubDate,
+              });
+            } catch (clipErr: any) {
+              console.warn(`[YouTube Worker] Capture Short -> Clip ignorée (${videoId}):`, clipErr?.message || clipErr);
+            }
+          }
           counts.skipped++;
           continue;
         }
