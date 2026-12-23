@@ -1,5 +1,6 @@
 import { PrismaClient } from "@prisma/client";
 import bcrypt from "bcrypt";
+import { adminPasswordProblem } from "../scripts/admin-password.js";
 
 const prisma = new PrismaClient();
 
@@ -106,14 +107,22 @@ async function main() {
   // 2. COMPTE SUPER ADMIN (SALIKA FAMANTA)
   // ======================================================
   console.log("👤 Validation du compte Super Admin : Salika Famanta...");
-  const adminSeedPassword = process.env.ADMIN_SEED_PASSWORD || (isProduction ? undefined : "00alpha0010");
-  const adminPasswordHash = adminSeedPassword ? await bcrypt.hash(adminSeedPassword, 12) : undefined;
-  if (isProduction && !adminPasswordHash) {
-    console.warn("⚠️ ADMIN_SEED_PASSWORD non défini en production : le mot de passe du compte Super Admin ne sera pas défini/modifié.");
+  const adminEmail = "salika.famanta@gmail.com";
+  const existingAdmin = await prisma.user.findUnique({ where: { email: adminEmail }, select: { passwordHash: true } });
+  // Le seed peut tourner à chaque démarrage : il ne remplace jamais un mot de passe déjà choisi.
+  let adminPasswordHash: string | undefined;
+  if (!existingAdmin?.passwordHash) {
+    const adminSeedPassword = process.env.ADMIN_SEED_PASSWORD;
+    const problem = adminSeedPassword ? adminPasswordProblem(adminSeedPassword) : "la variable n'est pas définie";
+    if (adminSeedPassword && !problem) {
+      adminPasswordHash = await bcrypt.hash(adminSeedPassword, 12);
+    } else {
+      console.warn(`⚠️ ADMIN_SEED_PASSWORD ignoré (${problem}) : le compte Super Admin n'a pas de mot de passe.`);
+    }
   }
 
   const superAdmin = await prisma.user.upsert({
-    where: { email: "salika.famanta@gmail.com" },
+    where: { email: adminEmail },
     update: {
       username: "salika",
       phoneNumber: "+22370009007",
@@ -122,7 +131,7 @@ async function main() {
       isVerified: true,
     },
     create: {
-      email: "salika.famanta@gmail.com",
+      email: adminEmail,
       username: "salika",
       phoneNumber: "+22370009007",
       fullName: "Salika Famanta",

@@ -1,131 +1,92 @@
+// Crée un compte Super Admin, ou remplace le mot de passe d'un compte existant.
+//
+//   ADMIN_EMAIL     compte visé (défaut : admin@bamakopodcast.ml)
+//   ADMIN_PASSWORD  mot de passe à appliquer, 12 caractères minimum (obligatoire)
+//
+// Aucun mot de passe ne doit être écrit dans ce fichier : le dépôt est public.
 import dotenv from "dotenv";
 dotenv.config();
 
 import { PrismaClient } from "@prisma/client";
 import bcrypt from "bcrypt";
+import { adminPasswordProblem } from "./admin-password.js";
 
 const prisma = new PrismaClient();
 const BCRYPT_ROUNDS = 12;
+const DEFAULT_ADMIN_EMAIL = "admin@bamakopodcast.ml";
 
 async function main() {
-  console.log("🚀 Initialisation du compte Admin...");
+  const email = (process.env.ADMIN_EMAIL || DEFAULT_ADMIN_EMAIL).trim().toLowerCase();
+  const password = process.env.ADMIN_PASSWORD;
+  if (!password) {
+    throw new Error("ADMIN_PASSWORD n'est pas défini. Aucun compte n'a été modifié.");
+  }
+  const problem = adminPasswordProblem(password);
+  if (problem) {
+    throw new Error(`ADMIN_PASSWORD refusé : ${problem}. Aucun compte n'a été modifié.`);
+  }
+
+  console.log(`🚀 Configuration du compte administrateur ${email}...`);
 
   // 1. S'assurer que les rôles existent
   const roles = ["USER", "CREATOR", "EDITOR", "ADMIN", "SUPER_ADMIN"];
-  const roleMap: Record<string, any> = {};
-
-  for (const r of roles) {
-    const roleRecord = await prisma.role.upsert({
-      where: { name: r },
+  const roleIds: Record<string, string> = {};
+  for (const name of roles) {
+    const role = await prisma.role.upsert({
+      where: { name },
       update: {},
-      create: { name: r, description: `Rôle système ${r}` },
+      create: { name, description: `Rôle système ${name}` },
     });
-    roleMap[r] = roleRecord;
+    roleIds[name] = role.id;
   }
 
-  const defaultAdminPassword = "admin123";
-  const passwordHash = await bcrypt.hash(defaultAdminPassword, BCRYPT_ROUNDS);
-
-  // 2. Créer ou mettre à jour le compte admin dédié
-  const adminEmail = "admin@bamakopodcast.ml";
-  const adminUser = await prisma.user.upsert({
-    where: { email: adminEmail },
-    update: {
-      passwordHash,
-      fullName: "Admin Bamako Podcast",
-      username: "admin",
-      phoneNumber: "+22370000000",
-      isVerified: true,
-      isSuspended: false,
-    },
-    create: {
-      email: adminEmail,
-      username: "admin",
-      fullName: "Admin Bamako Podcast",
-      phoneNumber: "+22370000000",
-      passwordHash,
-      isVerified: true,
-      isSuspended: false,
-    },
+  // 2. Créer le compte, ou remplacer son mot de passe
+  const passwordHash = await bcrypt.hash(password, BCRYPT_ROUNDS);
+  const existing = await prisma.user.findFirst({
+    where: { email: { equals: email, mode: "insensitive" } },
+    select: { id: true },
   });
-
-  // Associer les rôles ADMIN, SUPER_ADMIN, CREATOR, USER
-  const adminRoleNames = ["SUPER_ADMIN", "ADMIN", "CREATOR", "USER"];
-  for (const rName of adminRoleNames) {
-    const roleObj = roleMap[rName];
-    if (roleObj) {
-      await prisma.userRole.upsert({
-        where: {
-          userId_roleId: {
-            userId: adminUser.id,
-            roleId: roleObj.id,
-          },
+  const isDefaultAdmin = email === DEFAULT_ADMIN_EMAIL;
+  const user = existing
+    ? await prisma.user.update({
+        where: { id: existing.id },
+        data: {
+          passwordHash,
+          passwordResetToken: null,
+          passwordResetExpiresAt: null,
+          isVerified: true,
+          isSuspended: false,
         },
-        update: {},
-        create: {
-          userId: adminUser.id,
-          roleId: roleObj.id,
+      })
+    : await prisma.user.create({
+        data: {
+          email,
+          fullName: isDefaultAdmin ? "Admin Bamako Podcast" : email.split("@")[0],
+          ...(isDefaultAdmin ? { username: "admin", phoneNumber: "+22370000000" } : {}),
+          passwordHash,
+          isVerified: true,
+          isSuspended: false,
         },
       });
-    }
+
+  for (const name of ["SUPER_ADMIN", "ADMIN", "CREATOR", "USER"]) {
+    const key = { userId: user.id, roleId: roleIds[name] };
+    await prisma.userRole.upsert({ where: { userId_roleId: key }, update: {}, create: key });
   }
 
-  // 3. Créer ou mettre à jour également salika.famanta@gmail.com avec le même mot de passe
-  const salikaUser = await prisma.user.upsert({
-    where: { email: "salika.famanta@gmail.com" },
-    update: {
-      passwordHash,
-      isVerified: true,
-      isSuspended: false,
-    },
-    create: {
-      email: "salika.famanta@gmail.com",
-      username: "salika",
-      fullName: "Salika Famanta",
-      passwordHash,
-      isVerified: true,
-      isSuspended: false,
-    },
-  });
+  // 3. L'ancien mot de passe a pu servir à quelqu'un d'autre : on ferme ses sessions
+  await prisma.$transaction([
+    prisma.refreshToken.updateMany({ where: { userId: user.id }, data: { isRevoked: true } }),
+    prisma.session.deleteMany({ where: { userId: user.id } }),
+  ]);
 
-  for (const rName of adminRoleNames) {
-    const roleObj = roleMap[rName];
-    if (roleObj) {
-      await prisma.userRole.upsert({
-        where: {
-          userId_roleId: {
-            userId: salikaUser.id,
-            roleId: roleObj.id,
-          },
-        },
-        update: {},
-        create: {
-          userId: salikaUser.id,
-          roleId: roleObj.id,
-        },
-      });
-    }
-  }
-
-  console.log("✅ Compte Admin configuré avec succès !");
-  console.log("-----------------------------------------");
-  console.log("Compte 1 :");
-  console.log("  Email    : admin@bamakopodcast.ml");
-  console.log("  Identifiant : admin ou admin@bamakopodcast.ml ou +22370000000");
-  console.log("  Password : " + defaultAdminPassword);
-  console.log("  Rôles    : SUPER_ADMIN, ADMIN, CREATOR");
-  console.log("-----------------------------------------");
-  console.log("Compte 2 (Personnel) :");
-  console.log("  Email    : salika.famanta@gmail.com");
-  console.log("  Password : " + defaultAdminPassword);
-  console.log("  Rôles    : SUPER_ADMIN, ADMIN, CREATOR");
-  console.log("-----------------------------------------");
+  console.log(existing ? "✅ Mot de passe remplacé, sessions fermées." : "✅ Compte administrateur créé.");
 }
 
 main()
   .catch((e) => {
-    console.error("❌ Erreur :", e);
-    process.exit(1);
+    console.error("❌ Erreur :", e instanceof Error ? e.message : e);
+    process.exitCode = 1;
   })
   .finally(async () => {
     await prisma.$disconnect();
