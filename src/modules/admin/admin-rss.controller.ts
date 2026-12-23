@@ -7,6 +7,7 @@ import { prisma } from "../../config/prisma.js";
 import { parseImportSettings } from "../rss/rss-import-settings.js";
 import { SsrfProtectionService } from "../../services/ssrf-protection.service.js";
 import { LanguageValidationError, resolveLanguageMutation } from "../../utils/language.js";
+import { requireCountryId } from "../../utils/country.js";
 
 const sendSuccess = (res: Response, data: any, meta: any = null, code = 200) => res.status(code).json({ success: true, data, meta });
 const sendError = (res: Response, message: string, code = 400) => res.status(code).json({ success: false, error: message });
@@ -90,6 +91,7 @@ export class AdminRssController {
         fallbackPrimary: "fr",
       });
       const resolvedPrimaryLanguageCode = langMutation?.primaryCode || languageCode || "fr";
+      const resolvedCountryId = await requireCountryId(countryId);
       const resolvedSecondaryLanguages = langMutation?.secondaryCodes ?? [];
 
       // Transaction atomique pour garantir que l'import est complètement initialisé
@@ -102,7 +104,7 @@ export class AdminRssController {
             description: description || "",
             cover: cover || "",
             primaryLanguageCode: resolvedPrimaryLanguageCode,
-            countryId: countryId || "ML",
+            countryId: resolvedCountryId,
             city,
             status: "DRAFT",
             creationSource: "ADMIN",

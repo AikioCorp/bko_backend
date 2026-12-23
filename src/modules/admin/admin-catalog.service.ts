@@ -1,3 +1,4 @@
+import { requireCountryId } from "../../utils/country.js";
 import { prisma } from "../../config/prisma.js";
 import { slugify } from "../creator/creator-profile.service.js";
 import { MediaResolverService } from "../creator/media-resolver.service.js";
@@ -495,6 +496,7 @@ export class AdminCatalogService {
     });
     const primaryLanguageCode = langMutation?.primaryCode || "fr";
     const secondaryLanguageCodes = langMutation?.secondaryCodes ?? [];
+    const countryId = await requireCountryId(data.countryId);
 
     const podcast = await prisma.podcast.create({
       data: {
@@ -504,7 +506,7 @@ export class AdminCatalogService {
         shortDescription: data.shortDescription,
         cover: data.cover,
         banner: data.banner,
-        countryId: data.countryId || "ML",
+        countryId,
         primaryLanguageCode,
         city: data.city,
         website: data.website,

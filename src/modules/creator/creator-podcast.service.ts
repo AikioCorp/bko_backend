@@ -1,3 +1,4 @@
+import { requireCountryId } from "../../utils/country.js";
 import { prisma } from "../../config/prisma.js";
 import { slugify, CreatorProfileService } from "./creator-profile.service.js";
 import { MarketService } from "../markets/market.service.js";
@@ -80,10 +81,10 @@ export class CreatorPodcastService {
       if (!user) throw new Error("USER_NOT_FOUND");
       creatorProfile = await CreatorProfileService.createProfile(userId, {
         displayName: user.fullName || "Créateur",
-        countryId: data.countryId || "ML",
+        countryId: await requireCountryId(data.countryId),
       });
     }
-    const countryCode = data.countryId || creatorProfile.countryId || "ML";
+    const countryCode = await requireCountryId(data.countryId || creatorProfile.countryId);
 
     // Validation Marché : Vérifier que la création de podcast est autorisée dans ce pays
     const isAllowed = await MarketService.checkCapability(

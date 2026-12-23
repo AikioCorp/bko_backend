@@ -1,5 +1,6 @@
 import { PrismaClient } from "@prisma/client";
 import bcrypt from "bcrypt";
+import { EXTRA_COUNTRIES, EXTRA_LANGUAGES } from "../src/modules/referentials/reference-data.js";
 
 const prisma = new PrismaClient();
 
@@ -69,6 +70,14 @@ async function main() {
       update: l,
       create: l,
     });
+  }
+
+  // Pays et langues complémentaires (Panafricain, Togo, Niger, wolof, etc.) : ajout seul, sans écraser l'existant.
+  for (const c of EXTRA_COUNTRIES) {
+    await prisma.country.upsert({ where: { id: c.id }, update: {}, create: { ...c } });
+  }
+  for (const l of EXTRA_LANGUAGES) {
+    await prisma.language.upsert({ where: { code: l.code }, update: {}, create: { ...l } });
   }
 
   // 1.4 CATÉGORIES (Category)
