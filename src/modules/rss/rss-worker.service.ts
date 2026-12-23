@@ -1,4 +1,5 @@
 import { PrismaClient } from "@prisma/client";
+import { EpisodeLinkService } from "../catalog/episode-link.service.js";
 import { prisma } from "../../config/prisma.js";
 import { SsrfProtectionService } from "../../services/ssrf-protection.service.js";
 import { RssParserService, ParsedRssItem } from "./rss-parser.service.js";
@@ -419,6 +420,13 @@ export class RssWorkerService {
         },
       });
     });
+
+    // Épisode unifié : si la vidéo YouTube de cet épisode est déjà importée, on les relie (seuil strict).
+    if (createdEpisodeId) {
+      void EpisodeLinkService.tryLinkNewAudioEpisode(createdEpisodeId).catch((e) =>
+        console.error("[RSS Worker] Rapprochement YouTube ignoré :", e?.message)
+      );
+    }
 
     // Lors d'une synchronisation ultérieure (pas l'import initial), notifier les abonnés si l'épisode est publié directement
     if (!isInitialImport && status === "PUBLISHED" && createdEpisodeId) {

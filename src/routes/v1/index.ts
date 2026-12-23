@@ -12,6 +12,8 @@ import { InteractionController } from "../../modules/interactions/interaction.co
 import { PlaylistController } from "../../modules/playlists/playlist.controller.js";
 import { DownloadController } from "../../modules/downloads/download.controller.js";
 import { downloadRouter } from "../../modules/downloads/download.routes.js";
+import { CatalogAdminController } from "../../modules/catalog/catalog-admin.controller.js";
+import { AdminSyncController } from "../../modules/admin/admin-sync.controller.js";
 import { clipRouter } from "../../modules/clips/clip.routes.js";
 import { PodcastController } from "../../modules/podcasts/podcast.controller.js";
 import { EpisodeController } from "../../modules/episodes/episode.controller.js";
@@ -246,6 +248,8 @@ router.get("/admin/dashboard", authenticateToken, requirePermission("dashboard.v
 router.get("/admin/catalog", authenticateToken, requirePermission("catalog.view"), AdminController.getCatalog);
 router.get("/admin/episodes", authenticateToken, requirePermission("catalog.view"), AdminController.listAllEpisodes);
 router.get("/admin/catalog/health", authenticateToken, requirePermission("catalog.view"), AdminController.getContentHealth);
+router.post("/admin/podcasts/:id/sync", authenticateToken, requirePermission("catalog.edit"), AdminSyncController.syncNow);
+router.get("/admin/podcasts/duplicates", authenticateToken, requirePermission("catalog.view"), CatalogAdminController.duplicates);
 router.get("/admin/podcasts/:id", authenticateToken, requirePermission("catalog.view"), AdminController.getPodcast);
 router.get("/admin/podcasts/:id/episodes", authenticateToken, requirePermission("catalog.view"), AdminController.listEpisodes);
 import { AdminMediaController } from "../../modules/admin/admin-media.controller.js";
@@ -299,7 +303,14 @@ router.patch("/admin/podcasts/:id", authenticateToken, requirePermission("catalo
 router.delete("/admin/podcasts/:id", authenticateToken, requirePermission("catalog.delete"), AdminController.deletePodcast);
 router.post("/admin/podcasts/from-url", authenticateToken, requirePermission("catalog.create"), AdminController.addFromUrlPreview);
 router.post("/admin/podcasts/detect-duplicates", authenticateToken, requirePermission("catalog.view"), AdminController.detectDuplicates);
-router.post("/admin/podcasts/merge", authenticateToken, requirePermission("catalog.edit"), AdminController.mergePodcasts);
+router.post("/admin/podcasts/duplicates/ignore", authenticateToken, requirePermission("catalog.edit"), CatalogAdminController.ignoreDuplicate);
+router.post("/admin/podcasts/duplicates/auto-merge", authenticateToken, requirePermission("catalog.edit"), CatalogAdminController.autoMerge);
+router.post("/admin/podcasts/merge", authenticateToken, requirePermission("catalog.edit"), CatalogAdminController.merge);
+router.get("/admin/podcasts/:id/episode-link-candidates", authenticateToken, requirePermission("catalog.view"), CatalogAdminController.episodeLinkCandidates);
+router.post("/admin/episodes/link", authenticateToken, requirePermission("catalog.edit"), CatalogAdminController.linkEpisodes);
+router.post("/admin/episodes/:id/unlink", authenticateToken, requirePermission("catalog.edit"), CatalogAdminController.unlinkEpisode);
+router.patch("/admin/clips/:id/episode", authenticateToken, requirePermission("catalog.edit"), CatalogAdminController.setClipEpisode);
+router.post("/admin/clips/rematch", authenticateToken, requirePermission("catalog.edit"), CatalogAdminController.rematchClips);
 
 router.get("/admin/people", authenticateToken, requirePermission("catalog.view"), AdminController.listPeople);
 router.post("/admin/people", authenticateToken, requirePermission("catalog.create"), AdminController.createPerson);
@@ -525,6 +536,18 @@ router.get("/me/liked-ids", authenticateToken, InteractionController.getLikedEpi
 router.post("/me/history", authenticateToken, InteractionController.updatePlaybackHistory);
 router.get("/me/history", authenticateToken, InteractionController.getHistory);
 router.delete("/me/history", authenticateToken, InteractionController.clearHistory);
+router.get("/me/resume/:episodeId", authenticateToken, async (req: any, res) => {
+  try {
+    const { prisma } = await import("../../config/prisma.js");
+    const row = await prisma.playbackHistory.findUnique({
+      where: { userId_episodeId: { userId: req.user.id, episodeId: req.params.episodeId } },
+      select: { episodeId: true, positionSeconds: true, completed: true, lastPlayedAt: true },
+    });
+    return res.json({ success: true, data: row ?? { episodeId: req.params.episodeId, positionSeconds: 0, completed: false, lastPlayedAt: null } });
+  } catch {
+    return res.status(500).json({ success: false, error: { code: "INTERNAL_ERROR", message: "Erreur serveur." } });
+  }
+});
 router.get("/me/continue-listening", authenticateToken, InteractionController.getContinueListening);
 
 // --- PLAYLISTS ---

@@ -652,7 +652,11 @@ export class YouTubeWorkerService {
             },
           });
 
-          const episodePatch: Record<string, unknown> = {};
+          const episodePatch: Record<string, unknown> = {
+            youtubeVideoId: videoId,
+            videoUrl: canonicalUrl,
+            linkedBy: "AUTO",
+          };
           if (!match.episode.cover && item.thumbnailUrl) {
             episodePatch.cover = item.thumbnailUrl;
           }
@@ -727,6 +731,8 @@ export class YouTubeWorkerService {
           status,
           creationSource: "EXTERNAL_IMPORT",
           isManuallyEdited: false,
+          youtubeVideoId: videoId,
+          videoUrl: canonicalUrl,
           cover: item.thumbnailUrl,
           audioVideoSyncMode: "EXACT",
           audioVideoOffsetSeconds: 0,

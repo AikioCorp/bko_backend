@@ -1,5 +1,6 @@
 import { prisma } from "../../config/prisma.js";
 import { formatEpisodeWithMediaFlags } from "../../utils/episode.js";
+import { attachSourceInfo } from "../catalog/podcast-source-info.js";
 import { buildPodcastLanguageWhere, formatEpisodeLanguages, formatPodcastLanguages } from "../../utils/language.js";
 
 export class PodcastService {
@@ -145,8 +146,10 @@ export class PodcastService {
       })
     );
 
+    const decorated = await attachSourceInfo(formattedPodcasts);
+
     return {
-      data: formattedPodcasts,
+      data: decorated,
       pagination: {
         total,
         nextCursor,
@@ -221,8 +224,10 @@ export class PodcastService {
 
     const similarPodcasts = await this.getSimilarPodcasts(podcast.id);
 
+    const [withInfo] = await attachSourceInfo([podcast]);
+
     return formatPodcastLanguages({
-      ...podcast,
+      ...withInfo,
       episodes: (episodeLimit ? podcast.episodes.slice(0, episodeLimit) : podcast.episodes).map((ep) =>
         formatEpisodeLanguages(formatEpisodeWithMediaFlags(ep))
       ),

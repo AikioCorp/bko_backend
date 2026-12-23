@@ -20,7 +20,7 @@ export class AdminController {
 
   static async getCatalog(req: AuthenticatedRequest, res: Response) {
     try {
-      const { countryId, languageCode, language, lang, categoryId, status, ownershipStatus, creationSource, search, page, limit } = req.query;
+      const { countryId, languageCode, language, lang, categoryId, status, ownershipStatus, creationSource, source, sort, search, page, limit } = req.query;
       const data = await AdminCatalogService.getCatalog({
         countryId: countryId as string,
         languageCode: (languageCode || language || lang) as string,
@@ -28,6 +28,8 @@ export class AdminController {
         status: status as any,
         ownershipStatus: ownershipStatus as any,
         creationSource: creationSource as any,
+        source: source as string,
+        sort: sort as string,
         search: search as string,
         page: page ? parseInt(page as string, 10) : 1,
         limit: limit ? parseInt(limit as string, 10) : 20,

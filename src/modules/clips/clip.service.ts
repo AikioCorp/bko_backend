@@ -1,5 +1,6 @@
 import { ClipSourceType, ClipStatus, Prisma, PrismaClient } from "@prisma/client";
 import { z } from "zod";
+import { ClipMatchService } from "../catalog/clip-match.service.js";
 import { prisma } from "../../config/prisma.js";
 import { StorageFactory } from "../../services/storage/storage.factory.js";
 import { cleanDisplayTitle, decodeHtmlEntities } from "../../utils/text.js";
@@ -59,6 +60,7 @@ const clipInclude = {
       title: true,
       durationSeconds: true,
       cover: true,
+      youtubeVideoId: true,
       creationSource: true,
       podcast: {
         select: {
@@ -128,6 +130,14 @@ export const manageListClipsQuerySchema = z.object({
   sourceType: z.enum(["YOUTUBE_SHORT", "UPLOADED_VIDEO"]).optional(),
   podcastId: z.string().trim().min(1).optional(),
   featured: z
+    .union([z.boolean(), z.string()])
+    .optional()
+    .transform((v) => {
+      if (v === true || v === "true" || v === "1") return true;
+      if (v === false || v === "false" || v === "0") return false;
+      return undefined;
+    }),
+  matched: z
     .union([z.boolean(), z.string()])
     .optional()
     .transform((v) => {
@@ -776,6 +786,7 @@ export class ClipService {
       ...(query.sourceType ? { sourceType: query.sourceType } : {}),
       ...(query.podcastId ? { podcastId: query.podcastId } : {}),
       ...(query.featured !== undefined ? { isFeatured: query.featured } : {}),
+      ...(query.matched !== undefined ? { episodeId: query.matched ? { not: null } : null } : {}),
       ...(searchTerm
         ? {
             OR: [
@@ -1008,6 +1019,7 @@ export class ClipService {
       include: clipInclude,
     });
 
+    if (!resolvedEpisodeId) ClipMatchService.matchNewClip(created.id).catch(() => undefined);
     return formatManageClipDTO(created, false);
   }
 
@@ -1204,7 +1216,7 @@ export class ClipService {
     const thumbnailUrl = params.thumbnailUrl || buildYouTubeThumbnailUrl(params.youtubeVideoId);
     const durationSeconds = Math.max(0, Math.round(Number(params.durationSeconds || 0)));
 
-    return db.clip.upsert({
+    const upserted = await db.clip.upsert({
       where: { youtubeVideoId: params.youtubeVideoId },
       create: {
         title: cleanTitle,
@@ -1226,5 +1238,7 @@ export class ClipService {
         podcastId: params.podcastId,
       },
     });
+    ClipMatchService.matchNewClip(upserted.id).catch(() => undefined);
+    return upserted;
   }
 }

@@ -38,7 +38,31 @@ export const clipRouter = Router();
 
 // --- CLIPS PUBLICS (/api/v1/clips) ---
 clipRouter.get("/clips", optionalAuthenticateToken, ClipController.listPublic);
+clipRouter.get("/podcasts/:id/clips", optionalAuthenticateToken, ClipController.listByPodcast);
 clipRouter.delete("/clips/seen", authenticateToken, ClipController.clearSeen);
+clipRouter.get("/clips/:id/share", async (req, res) => {
+  try {
+    const { prisma } = await import("../../config/prisma.js");
+    const clip = await prisma.clip.findFirst({
+      where: { id: req.params.id, status: "PUBLISHED" },
+      select: { id: true, title: true, thumbnailUrl: true, podcast: { select: { name: true } } },
+    });
+    if (!clip) return res.status(404).json({ success: false, error: { code: "CLIP_NOT_FOUND", message: "Clip introuvable." } });
+    const base = (process.env.APP_URL || "https://www.bamakopodcast.studio").replace(/\/$/, "");
+    return res.json({
+      success: true,
+      data: {
+        url: `${base}/clips/${clip.id}`,
+        deepLink: `bamakopodcast://clips/${clip.id}`,
+        title: clip.title,
+        podcastName: clip.podcast?.name ?? null,
+        thumbnail: clip.thumbnailUrl ?? null,
+      },
+    });
+  } catch {
+    return res.status(500).json({ success: false, error: { code: "INTERNAL_ERROR", message: "Erreur serveur." } });
+  }
+});
 clipRouter.get("/clips/:id", optionalAuthenticateToken, ClipController.getPublicById);
 clipRouter.post("/clips/:id/view", clipViewLimiter, optionalAuthenticateToken, ClipController.recordView);
 clipRouter.post("/clips/:id/like", authenticateToken, ClipController.toggleLike);
@@ -70,6 +94,7 @@ clipRouter.post(
   ClipController.adminCreateUploadUrl
 );
 clipRouter.patch("/admin/clips/:id", authenticateToken, requirePermission("catalog.edit"), ClipController.adminUpdate);
+clipRouter.put("/admin/clips/:id", authenticateToken, requirePermission("catalog.edit"), ClipController.adminUpdate);
 clipRouter.delete("/admin/clips/:id", authenticateToken, requirePermission("catalog.delete"), ClipController.adminDelete);
 
 // --- CLIPS CRÉATEUR (/api/v1/creator/clips) ---

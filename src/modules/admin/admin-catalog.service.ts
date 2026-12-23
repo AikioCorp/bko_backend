@@ -4,6 +4,7 @@ import { MediaResolverService } from "../creator/media-resolver.service.js";
 import { AuditService } from "../../services/audit.service.js";
 import { PodcastOwnershipStatus, CreationSource, PodcastStatus, MediaSourceType } from "@prisma/client";
 import { AdminEpisodeService } from "./admin-episode.service.js";
+import { attachSourceInfo, sourceWhere } from "../catalog/podcast-source-info.js";
 import {
   buildEpisodeLanguageWhere,
   buildPodcastLanguageWhere,
@@ -20,66 +21,118 @@ export class AdminCatalogService {
     status?: PodcastStatus;
     ownershipStatus?: PodcastOwnershipStatus;
     creationSource?: CreationSource;
+    source?: string;
+    sort?: string;
     search?: string;
     page?: number;
     limit?: number;
   }) {
-    const page = filters.page || 1;
-    const limit = filters.limit || 20;
+    const page = Math.max(1, filters.page || 1);
+    const limit = Math.min(200, Math.max(1, filters.limit || 20));
     const skip = (page - 1) * limit;
 
-    const where: any = {};
-    const andConditions: any[] = [];
-    if (filters.countryId) where.countryId = filters.countryId;
-    const langWhere = buildPodcastLanguageWhere(filters.languageCode);
-    if (langWhere) andConditions.push(langWhere);
-    if (filters.status) where.status = filters.status;
-    if (filters.ownershipStatus) where.ownershipStatus = filters.ownershipStatus;
-    if (filters.creationSource) where.creationSource = filters.creationSource;
-    if (filters.categoryId) {
-      where.categories = { some: { categoryId: filters.categoryId } };
-    }
-    if (filters.search) {
-      const cleanSearch = filters.search.normalize("NFD").replace(/[\u0300-\u036f]/g, "");
-      const slugSearch = cleanSearch.toLowerCase().replace(/['’\s]+/g, "-");
-      andConditions.push({
-        OR: [
-          { name: { contains: filters.search, mode: "insensitive" } },
-          { name: { contains: cleanSearch, mode: "insensitive" } },
-          { slug: { contains: slugSearch, mode: "insensitive" } },
-          { slug: { contains: cleanSearch.replace(/[^a-zA-Z0-9]/g, ""), mode: "insensitive" } },
-          { description: { contains: filters.search, mode: "insensitive" } },
-        ],
-      });
-    }
-    if (andConditions.length > 0) where.AND = andConditions;
+    const buildWhere = (omit: { status?: boolean; source?: boolean } = {}) => {
+      const where: any = {};
+      const andConditions: any[] = [];
+      if (filters.countryId) where.countryId = filters.countryId;
+      const langWhere = buildPodcastLanguageWhere(filters.languageCode);
+      if (langWhere) andConditions.push(langWhere);
+      if (filters.status && !omit.status) where.status = filters.status;
+      if (filters.ownershipStatus) where.ownershipStatus = filters.ownershipStatus;
+      if (filters.creationSource) where.creationSource = filters.creationSource;
+      if (filters.categoryId) {
+        where.categories = { some: { categoryId: filters.categoryId } };
+      }
+      if (!omit.source) {
+        const sw = sourceWhere(filters.source);
+        if (sw) andConditions.push(sw);
+      }
+      if (filters.search) {
+        const cleanSearch = filters.search.normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+        const slugSearch = cleanSearch.toLowerCase().replace(/['’\s]+/g, "-");
+        andConditions.push({
+          OR: [
+            { name: { contains: filters.search, mode: "insensitive" } },
+            { name: { contains: cleanSearch, mode: "insensitive" } },
+            { slug: { contains: slugSearch, mode: "insensitive" } },
+            { slug: { contains: cleanSearch.replace(/[^a-zA-Z0-9]/g, ""), mode: "insensitive" } },
+            { description: { contains: filters.search, mode: "insensitive" } },
+            { youtubeChannel: { channelTitle: { contains: filters.search, mode: "insensitive" } } },
+          ],
+        });
+      }
+      if (andConditions.length > 0) where.AND = andConditions;
+      return where;
+    };
 
-    const [items, total] = await Promise.all([
+    const where = buildWhere();
+    let orderBy: any = { createdAt: "desc" };
+    switch (filters.sort) {
+      case "oldest": orderBy = { createdAt: "asc" }; break;
+      case "name": orderBy = { name: "asc" }; break;
+      case "episodes": orderBy = { episodes: { _count: "desc" } }; break;
+      case "clips": orderBy = { clips: { _count: "desc" } }; break;
+      case "followers": orderBy = { followers: { _count: "desc" } }; break;
+      case "updated": orderBy = { updatedAt: "desc" }; break;
+    }
+
+    const whereNoStatus = buildWhere({ status: true });
+    const whereNoSource = buildWhere({ source: true });
+
+    const [items, total, byStatusRows, rssOnly, ytOnly, both, manual, all] = await Promise.all([
       prisma.podcast.findMany({
         where,
         skip,
         take: limit,
-        orderBy: { createdAt: "desc" },
+        orderBy: [orderBy, { id: "asc" }],
         include: {
           country: true,
           primaryLanguage: true,
           secondaryLanguages: { include: { language: true } },
           categories: { include: { category: true } },
           rssFeed: true,
-          _count: { select: { episodes: true } },
+          youtubeChannel: { select: { channelId: true, channelTitle: true, channelHandle: true, syncStatus: true, lastSyncAt: true, errorMessage: true } },
+          _count: { select: { episodes: true, clips: true, followers: true } },
         },
       }),
       prisma.podcast.count({ where }),
+      // Compteurs par statut sur TOUTE la base (filtres hors statut), jamais sur la page courante.
+      prisma.podcast.groupBy({ by: ["status"], where: whereNoStatus, _count: { _all: true } }),
+      prisma.podcast.count({ where: { AND: [whereNoSource, sourceWhere("rss")!] } }),
+      prisma.podcast.count({ where: { AND: [whereNoSource, sourceWhere("youtube")!] } }),
+      prisma.podcast.count({ where: { AND: [whereNoSource, sourceWhere("both")!] } }),
+      prisma.podcast.count({ where: { AND: [whereNoSource, sourceWhere("manual")!] } }),
+      prisma.podcast.count(),
     ]);
 
+    const byStatus: Record<string, number> = {};
+    for (const st of ["DRAFT", "PENDING_REVIEW", "PUBLISHED", "UNLISTED", "ARCHIVED", "SUSPENDED"]) byStatus[st] = 0;
+    for (const row of byStatusRows) byStatus[row.status] = row._count._all;
+
+    const decorated = await attachSourceInfo(items.map((item) => formatPodcastLanguages(item)));
+
     return {
-      items: items.map((item) => formatPodcastLanguages(item)),
+      items: decorated,
       pagination: {
         page,
         limit,
         total,
         totalPages: Math.ceil(total / limit),
       },
+      counts: {
+        all,
+        total,
+        byStatus,
+        published: byStatus.PUBLISHED,
+        bySource: { rss: rssOnly, youtube: ytOnly, both, manual },
+        ALL: all,
+        PUBLISHED: byStatus.PUBLISHED ?? 0,
+        DRAFT: byStatus.DRAFT ?? 0,
+        PENDING: byStatus.PENDING_REVIEW ?? 0,
+        SUSPENDED: byStatus.SUSPENDED ?? 0,
+        ARCHIVED: byStatus.ARCHIVED ?? 0,
+      },
+      sourceCounts: { RSS: rssOnly, YOUTUBE: ytOnly, BOTH: both, MANUAL: manual },
     };
   }
 

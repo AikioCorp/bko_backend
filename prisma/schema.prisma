@@ -810,6 +810,9 @@ model Episode {
   youtubeImportedVideos YoutubeImportedVideo[]
   audioVideoSyncMode    String                 @default("EXACT")
   audioVideoOffsetSeconds Int                  @default(0)
+  youtubeVideoId      String?
+  videoUrl            String?
+  linkedBy            String?
   uploadSessions      UploadSession[]
   listeningSessions   ListeningSession[]
   listeningEvents     ListeningEvent[]
@@ -830,6 +833,8 @@ model Episode {
   @@unique([podcastId, slug])
   @@index([publishedAt])
   @@index([status])
+  @@index([youtubeVideoId])
+  @@index([podcastId, status, publishedAt])
 }
 
 model UploadSession {
@@ -2319,6 +2324,9 @@ model Clip {
   isFeatured      Boolean        @default(false)
   status          ClipStatus     @default(PUBLISHED)
   publishedAt     DateTime       @default(now())
+  matchSource     String?
+  matchConfidence Float?
+  matchedAt       DateTime?
 
   podcastId   String?
   podcast     Podcast? @relation(fields: [podcastId], references: [id], onDelete: SetNull)
@@ -2337,6 +2345,7 @@ model Clip {
   @@index([status, publishedAt])
   @@index([podcastId, status])
   @@index([isFeatured, status])
+  @@index([episodeId])
 }
 
 model ClipLike {
@@ -2396,3 +2405,15 @@ model ClipCommentLike {
 
 
 
+
+model PodcastMergeDecision {
+  id          String   @id @default(cuid())
+  podcastAId  String
+  podcastBId  String
+  decision    String
+  score       Float?
+  decidedById String?
+  createdAt   DateTime @default(now())
+
+  @@unique([podcastAId, podcastBId])
+}

@@ -1,3 +1,4 @@
+import { prisma } from "../../config/prisma.js";
 import { Request, Response } from "express";
 import { z } from "zod";
 import { AuthenticatedRequest } from "../../middlewares/auth.middleware.js";
@@ -22,6 +23,22 @@ export class ClipController {
     try {
       const userId = (req as AuthenticatedRequest).user?.id;
       const result = await ClipService.listPublicClips(req.query, userId);
+      return sendSuccess(res, result);
+    } catch (err) {
+      return handleClipError(res, err);
+    }
+  }
+
+  /** GET /podcasts/:id/clips — clips publiés d'une émission (id ou slug). */
+  static async listByPodcast(req: Request, res: Response) {
+    try {
+      const userId = (req as AuthenticatedRequest).user?.id;
+      const podcast = await prisma.podcast.findFirst({
+        where: { OR: [{ id: req.params.id }, { slug: req.params.id }] },
+        select: { id: true },
+      });
+      if (!podcast) return sendSuccess(res, { items: [], nextCursor: null, total: 0 });
+      const result = await ClipService.listPublicClips({ ...req.query, podcastId: podcast.id }, userId);
       return sendSuccess(res, result);
     } catch (err) {
       return handleClipError(res, err);

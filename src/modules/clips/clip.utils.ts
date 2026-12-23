@@ -16,8 +16,11 @@ export interface ClipEpisodeDTO {
   slug: string;
   title: string;
   durationSeconds: number;
+  duration: number;
   audioUrl: string | null;
+  youtubeVideoId: string | null;
   cover: string | null;
+  thumbnail: string | null;
 }
 
 export interface ClipDTO {
@@ -37,6 +40,9 @@ export interface ClipDTO {
   publishedAt: string;
   podcast: ClipPodcastDTO | null;
   episode: ClipEpisodeDTO | null;
+  episodeId: string | null;
+  matchSource: string | null;
+  matchConfidence: number | null;
 }
 
 export interface ClipCommentAuthorDTO {
@@ -301,6 +307,14 @@ function extractEpisodeAudioUrl(episode: any): string | null {
   return primaryAudio?.externalUrl || null;
 }
 
+function extractEpisodeYoutubeId(episode: any): string | null {
+  if (!episode) return null;
+  if (episode.youtubeVideoId) return episode.youtubeVideoId;
+  const sources = Array.isArray(episode.mediaSources) ? episode.mediaSources : [];
+  const yt = sources.find((s: any) => s.provider === "YOUTUBE" && s.externalId);
+  return yt?.externalId || null;
+}
+
 export function formatClipDTO(clip: any, liked = false): ClipDTO {
   const youtubeVideoId: string | null = clip.youtubeVideoId ?? null;
   const thumbnailUrl: string | null =
@@ -324,7 +338,10 @@ export function formatClipDTO(clip: any, liked = false): ClipDTO {
       title: cleanDisplayTitle(clip.episode.title),
       durationSeconds: Number(clip.episode.durationSeconds || 0),
       audioUrl: extractEpisodeAudioUrl(clip.episode),
+      youtubeVideoId: extractEpisodeYoutubeId(clip.episode),
       cover: flagged?.cover || clip.episode.cover || podcast?.cover || null,
+      duration: Number(clip.episode.durationSeconds || 0),
+      thumbnail: flagged?.cover || clip.episode.cover || podcast?.cover || null,
     };
   }
 
@@ -350,6 +367,9 @@ export function formatClipDTO(clip: any, liked = false): ClipDTO {
     publishedAt,
     podcast,
     episode,
+    episodeId: clip.episodeId ?? null,
+    matchSource: clip.matchSource ?? null,
+    matchConfidence: clip.matchConfidence ?? null,
   };
 }
 
@@ -359,7 +379,6 @@ export function formatManageClipDTO(clip: any, liked = false): ManageClipDTO {
     ...base,
     status: clip.status,
     podcastId: clip.podcastId ?? null,
-    episodeId: clip.episodeId ?? null,
     createdById: clip.createdById ?? null,
     createdAt:
       clip.createdAt instanceof Date
